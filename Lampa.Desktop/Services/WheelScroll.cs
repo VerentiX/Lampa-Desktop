@@ -22,6 +22,10 @@ internal static class WheelScroll
         var viewer = FindScrollable(origin);
         if (viewer is null) return;
 
+        // A virtualized ItemsControl otherwise interprets pixel offsets as item counts.
+        if (viewer.CanContentScroll && viewer.Content is ItemsPresenter presenter)
+            VirtualizingPanel.SetScrollUnit((DependencyObject?)ItemsControl.GetItemsOwner(presenter) ?? presenter, ScrollUnit.Pixel);
+
         var last = viewer.GetValue(LastUtcProperty) is DateTime stored ? stored : DateTime.MinValue;
         var now = DateTime.UtcNow;
         viewer.SetValue(LastUtcProperty, now);

@@ -35,6 +35,7 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
     private readonly ObservableCollection<JournalRow> _journal = [];
     private readonly ConcurrentQueue<LogEntry> _pending = new();
     private readonly DispatcherTimer _uiTimer;
+    private ClashConnectionsSnapshot? _latestConnections;
     private AppSettings? _settings;
     private ClashConnectionMonitor? _connections;
     private bool _accessTab;
@@ -45,7 +46,7 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
     {
         InitializeComponent();
         JournalList.ItemsSource = _journal;
-        _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _uiTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
         _uiTimer.Tick += (_, _) => DrainPending();
     }
 
@@ -53,7 +54,7 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
     {
         _settings = settings;
         _connections = connections;
-        if (_active) { RebuildJournal(); return; }
+        if (_active) return;
         _active = true;
         RebuildJournal();
         LogStore.Instance.AddListener();
@@ -70,15 +71,21 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
         LogStore.Instance.Appended -= OnLog;
         LogStore.Instance.RemoveListener();
         DetachLive();
+        _pending.Clear();
+        Interlocked.Exchange(ref _latestConnections, null);
     }
 
-    private void OnLog(LogEntry entry) => _pending.Enqueue(entry);
+    private void OnLog(LogEntry entry)
+    {
+        _pending.Enqueue(entry);
+        while (_pending.Count > 400) _pending.TryDequeue(out _);
+    }
 
     private void DrainPending()
     {
         if (!_active) return;
         var added = false;
-        while (_pending.TryDequeue(out var entry))
+        for (var i = 0; i < 40 && _pending.TryDequeue(out var entry); i++)
         {
             var row = ToRow(entry);
             if (!Matches(row)) continue;
@@ -86,7 +93,9 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
             added = true;
             while (_journal.Count > LogStore.UiCap) _journal.RemoveAt(0);
         }
-        if (!_accessTab)
+        var snapshot = Interlocked.Exchange(ref _latestConnections, null);
+        if (_accessTab && snapshot is not null) RenderConnections(snapshot);
+        if (!_accessTab && added)
             FooterText.Text = $"{_journal.Count} строк";
         if (added && FollowTailCheck.IsChecked == true && JournalList.Items.Count > 0)
             JournalList.ScrollIntoView(JournalList.Items[^1]);
@@ -132,21 +141,20 @@ public partial class LogsPanel : System.Windows.Controls.UserControl
         _connections.RemoveLiveViewer();
     }
 
-    private void OnConnections(ClashConnectionsSnapshot snapshot)
+    private void OnConnections(ClashConnectionsSnapshot snapshot) =>
+        Interlocked.Exchange(ref _latestConnections, snapshot);
+
+    private void RenderConnections(ClashConnectionsSnapshot snapshot)
     {
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (!_active || !_accessTab) return;
-            var filter = FilterBox.Text.Trim();
-            IEnumerable<ConnectionRow> rows = snapshot.Rows;
-            if (!string.IsNullOrEmpty(filter))
-                rows = rows.Where(x => x.Host.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-                                       x.Chain.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-                                       x.Process.Contains(filter, StringComparison.OrdinalIgnoreCase));
-            var list = rows.ToList();
-            ConnectionsList.ItemsSource = list;
-            FooterText.Text = $"активных {list.Count} · ↓ {ByteText.Size(snapshot.DownloadTotal)} · ↑ {ByteText.Size(snapshot.UploadTotal)}";
-        });
+        var filter = FilterBox.Text.Trim();
+        IEnumerable<ConnectionRow> rows = snapshot.Rows;
+        if (!string.IsNullOrEmpty(filter))
+            rows = rows.Where(x => x.Host.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                                   x.Chain.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                                   x.Process.Contains(filter, StringComparison.OrdinalIgnoreCase));
+        var list = rows.ToList();
+        ConnectionsList.ItemsSource = list;
+        FooterText.Text = $"активных {list.Count} · ↓ {ByteText.Size(snapshot.DownloadTotal)} · ↑ {ByteText.Size(snapshot.UploadTotal)}";
     }
 
     private async void CloseAll_Click(object sender, RoutedEventArgs e)

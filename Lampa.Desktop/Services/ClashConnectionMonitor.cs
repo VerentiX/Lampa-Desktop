@@ -36,6 +36,7 @@ public sealed class ClashConnectionsSnapshot
 public sealed class ClashConnectionMonitor : IDisposable
 {
     private readonly AppSettings _settings;
+    private readonly bool _persistHistory;
     private string ApiRoot => $"http://127.0.0.1:{(_settings.ClashApiPort is > 1024 and < 65534 ? _settings.ClashApiPort : 19090)}";
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromMilliseconds(800) };
     private readonly Dictionary<string, (long Up, long Down, long Stamp)> _speeds = [];
@@ -44,13 +45,15 @@ public sealed class ClashConnectionMonitor : IDisposable
     private readonly System.Threading.Timer _timer;
     private int _liveViewers;
     private bool _running;
+    private int _polling;
     private bool _disposed;
 
     public event Action<ClashConnectionsSnapshot>? Updated;
 
-    public ClashConnectionMonitor(AppSettings settings)
+    public ClashConnectionMonitor(AppSettings settings, bool persistHistory = true)
     {
         _settings = settings;
+        _persistHistory = persistHistory;
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "lampa");
         _timer = new System.Threading.Timer(_ => _ = PollAsync(), null, Timeout.Infinite, Timeout.Infinite);
     }
@@ -129,7 +132,7 @@ public sealed class ClashConnectionMonitor : IDisposable
         }
 
         var live = Volatile.Read(ref _liveViewers) > 0;
-        var persist = _settings.AccessLogEnabled && LogStore.ParseLevel(_settings.LogLevel) != AppLogLevel.None;
+        var persist = _persistHistory && _settings.AccessLogEnabled && LogStore.ParseLevel(_settings.LogLevel) != AppLogLevel.None;
         if (!live && !persist)
         {
             _timer.Change(Timeout.Infinite, Timeout.Infinite);
@@ -142,16 +145,18 @@ public sealed class ClashConnectionMonitor : IDisposable
 
     private async Task PollAsync()
     {
-        if (!_running || _disposed) return;
+        if (!_running || _disposed || Interlocked.CompareExchange(ref _polling, 1, 0) != 0) return;
         try
         {
             using var response = await _http.GetAsync($"{ApiRoot}/connections");
             if (!response.IsSuccessStatusCode) return;
             var json = await response.Content.ReadAsStringAsync();
-            var snapshot = Parse(json, persist: _settings.AccessLogEnabled && LogStore.ParseLevel(_settings.LogLevel) != AppLogLevel.None);
-            Updated?.Invoke(snapshot);
+            if (!_running || _disposed) return;
+            var snapshot = Parse(json, persist: _persistHistory && _settings.AccessLogEnabled && LogStore.ParseLevel(_settings.LogLevel) != AppLogLevel.None);
+            if (_running && !_disposed) Updated?.Invoke(snapshot);
         }
         catch { }
+        finally { Volatile.Write(ref _polling, 0); }
     }
 
     private ClashConnectionsSnapshot Parse(string json, bool persist)

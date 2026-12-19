@@ -28,7 +28,7 @@ public sealed class SubscriptionService
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
-                lastError = new TimeoutException($"Шлюз не ответил: {candidate}");
+                lastError = new TimeoutException($"Шлюз не ответил: {HostOf(candidate)}");
             }
             catch (Exception ex)
             {
@@ -48,9 +48,11 @@ public sealed class SubscriptionService
         request.Headers.UserAgent.ParseAdd(singBoxCompatibilityRetry ? "LxBox-android/2.20.12" : "Lampa-Desktop-SB");
         request.Headers.TryAddWithoutValidation("X-Lampa-Client", "desktop");
         using var response = await _http.SendAsync(request, token);
-        if (!response.IsSuccessStatusCode) return null;
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Сервер подписки ответил {(int)response.StatusCode}");
         var body = (await response.Content.ReadAsStringAsync(token)).Trim();
-        if (body.Length == 0) return null;
+        if (body.Length == 0)
+            throw new InvalidOperationException("Сервер подписки вернул пустой ответ");
         if (!singBoxCompatibilityRetry && IsLegacyXrayResponse(body))
             return await FetchOneAsync(url, token, true);
         var metadata = ReadMetadata(response);
@@ -63,9 +65,13 @@ public sealed class SubscriptionService
                      || x.StartsWith("trojan://", StringComparison.OrdinalIgnoreCase)
                      || x.StartsWith("ss://", StringComparison.OrdinalIgnoreCase))
             .Select((link, index) => new ProxyProfile { Link = link, Name = GetName(link, index + 1) }).ToList();
-        if (profiles.Count == 0) return null;
+        if (profiles.Count == 0)
+            throw new InvalidOperationException("В ответе подписки нет серверов");
         return new SubscriptionResult(profiles, metadata);
     }
+
+    private static string HostOf(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : "подписка";
 
     private static bool IsLegacyXrayResponse(string body)
     {

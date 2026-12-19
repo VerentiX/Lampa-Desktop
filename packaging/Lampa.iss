@@ -1,5 +1,5 @@
 #define MyAppName "Lampa Desktop"
-#define MyAppVersion "1.0.18"
+#define MyAppVersion "1.0.25"
 #define MyAppPublisher "Lampa"
 #define MyAppExeName "Lampa.exe"
 
@@ -56,6 +56,19 @@ Filename: "schtasks.exe"; Parameters: "/Delete /TN ""Lampa Desktop"" /F"; Flags:
 Filename: "{app}\{#MyAppExeName}"; Description: "Запустить Lampa Desktop"; Flags: nowait postinstall skipifsilent runascurrentuser
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExitCode: Integer;
+  ExistingExe: String;
+begin
+  Result := '';
+  ExistingExe := ExpandConstant('{app}\Lampa.exe');
+  if FileExists(ExistingExe) then
+    if not Exec(ExistingExe, '--shutdown-for-uninstall', '', SW_HIDE,
+                ewWaitUntilTerminated, ExitCode) then
+      Result := 'Не удалось закрыть работающую Lampa. Закройте её и повторите установку.';
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;

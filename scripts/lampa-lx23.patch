@@ -1,0 +1,860 @@
+diff --git a/docs-lx/lampa-custom-lx23.md b/docs-lx/lampa-custom-lx23.md
+new file mode 100644
+index 00000000..0a1ca3ca
+--- /dev/null
++++ b/docs-lx/lampa-custom-lx23.md
+@@ -0,0 +1,42 @@
++# Lampa custom core: 1.14.3-lx.23
++
++Base: upstream `Leadaxe/sing-box-lx` tag `v1.14.3-lx.23`.
++Port source: the uncommitted custom delta in `C:/Projects/sing-box-lx-1410`
++(base `v1.14.2-lx.10`), used by the previous Android AAR.
++
++## Preserved extensions
++
++- `active_check_interval` and `active_check_failures`: selected-node checks,
++  with device-pause gating and cleanup in the new scoped lifecycle.
++- `balancer.priority_recheck_interval`: for pool=1 / pool_tolerance=0,
++  periodically retry only higher-priority nodes and return to the first live one.
++- Publish the first live result during least_test startup without waiting for
++  the slowest probe. New failover selection semantics stay unchanged.
++- XHTTP camelCase `sessionIDLength` / `sessionIDTable`, including defaults.
++- XHTTP range fields accept both strings and integer JSON values.
++
++## Compatibility
++
++The official base removed passive_check. This build accepts the old field so
++existing Lampa configs still load, but logs a warning and ignores it. It does
++not restore the removed passive-liveness behavior. Use the upstream failover
++mode for held-node probing. Existing Lampa routing modes are not changed.
++
++The new base's failover, tick freshness, dead-slot skipping, XHTTP path query,
++uTLS and shutdown fixes are retained. Android build flags also include the
++new TrustTunnel protocol. The old AAR remains available for rollback.
++
++## Reproduction
++
++Clone the base recursively (at its exact tag), then apply lampa-lx23.patch:
++
++    git apply /path/to/lampa-lx23.patch
++
++Run build-lampa-core.ps1 with SourceDir, ToolchainRoot and NdkVersion.
++It writes an all-ABI AAR into SourceDir; no application or device is modified.
++Use Go 1.26.8, Java 17, Android NDK 28.2.13676358 (local build), API 24.
++The toolchain root contains go1268/, gopath/bin/gomobile.exe, jdk17/, android-sdk/.
++The gomobile/gobind tools must match the module's sagernet/gomobile version.
++
++Validation: option, XHTTP and group tests, including custom regression cases;
++Android libbox build and app Kotlin compilation. See the chat for actual results.
+diff --git a/option/group.go b/option/group.go
+index 71ac4709..f3bb6665 100644
+--- a/option/group.go
++++ b/option/group.go
+@@ -18,6 +18,13 @@ type URLTestOutboundOptions struct {
+ 	// lx: SPEC 019 v2 — load-balancing.
+ 	Mode     string                  `json:"mode,omitempty"` // least_test (default) | round_robin | failover
+ 	Balancer *URLTestBalancerOptions `json:"balancer,omitempty"`
++	// lx: Lampa compatibility: accept legacy passive_check; failover replaces it.
++	PassiveCheck bool `json:"passive_check,omitempty"`
++	// lx:begin SPEC 054 — selected-node active health check.
++	ActiveCheckInterval badoption.Duration `json:"active_check_interval,omitempty"`
++	ActiveCheckFailures uint8              `json:"active_check_failures,omitempty"`
++	// lx:end SPEC 054
++
+ }
+ 
+ // URLTestBalancerOptions configures round_robin: a fixed-size pool of live nodes, lazily
+@@ -25,8 +32,9 @@ type URLTestOutboundOptions struct {
+ // round_robin (defaults {pool:3, pool_tolerance:0} apply when omitted); set with any other
+ // mode is an error.
+ type URLTestBalancerOptions struct {
+-	Pool          int    `json:"pool,omitempty"`           // rotation pool size, default 3, < 1 is an error
+-	PoolTolerance uint16 `json:"pool_tolerance,omitempty"` // ms; 0 = first-live-fill, > 0 = top-N-by-delay with eviction threshold
++	Pool                    int                `json:"pool,omitempty"`                      // rotation pool size, default 3, < 1 is an error
++	PoolTolerance           uint16             `json:"pool_tolerance,omitempty"`            // ms; 0 = first-live-fill, > 0 = top-N-by-delay with eviction threshold
++	PriorityRecheckInterval badoption.Duration `json:"priority_recheck_interval,omitempty"` // pool=1 first-live: probe only higher-priority nodes at this cadence
+ 	// StickyHash key components: process|domain|source_ip|dest_ip|dest_port.
+ 	// Omitted → default ["process","domain"]. To DISABLE stickiness use ["none"] — a bare [] is
+ 	// NOT honoured because the config decoder (badjson.UnmarshallExcludedContext) re-marshals
+diff --git a/option/v2ray_xhttp.go b/option/v2ray_xhttp.go
+index fa772ae1..58d2e3b4 100644
+--- a/option/v2ray_xhttp.go
++++ b/option/v2ray_xhttp.go
+@@ -15,10 +15,8 @@ import "github.com/sagernet/sing/common/json/badoption"
+ //   - "stream-one" : a single bidirectional HTTP stream (request body up,
+ //     response body down) — the closest analogue to httpupgrade.
+ //
+-// Range fields (uplink_chunk_size, sc_*) are expressed Xray-style as the string
+-// "min-max" (e.g. "3000-4000") or a single integer ("4000" == "4000-4000"); empty
+-// selects the documented default. This mirrors x_padding_bytes and avoids adding a
+-// range type to the option layer.
++// Range fields (uplink_chunk_size, sc_*) accept Xray's "min-max" string or a
++// bare JSON number. Empty selects the documented default. See V2RayXHTTPRange.
+ type V2RayXHTTPOptions struct {
+ 	// ---- v1 fields (unchanged, preserved verbatim) --------------------------
+ 
+@@ -35,7 +33,7 @@ type V2RayXHTTPOptions struct {
+ 	// XPaddingBytes is the inclusive byte-length range of the padding value
+ 	// ("min-max", e.g. "100-1000", or a single integer). Empty defaults to
+ 	// "100-1000".
+-	XPaddingBytes string `json:"x_padding_bytes,omitempty"`
++	XPaddingBytes V2RayXHTTPRange `json:"x_padding_bytes,omitempty"`
+ 	// Xmux configures HTTP connection reuse (Xray "XMUX"). A nil value still
+ 	// enables XMUX with Xray-compatible defaults (see V2RayXHTTPXmuxOptions) —
+ 	// matching Xray-core, where the pool is always on. See SPECS/TASKS/059.
+@@ -59,6 +57,11 @@ type V2RayXHTTPOptions struct {
+ 	// when placement is not "path". Empty defaults to "X-Session" (header) or
+ 	// "x_session" (query/cookie).
+ 	SessionKey string `json:"session_key,omitempty"`
++	// SessionIDLength and SessionIDTable intentionally use Xray's native
++	// camelCase JSON keys. Setting either enables short session IDs; otherwise
++	// the transport keeps generating dashed UUIDs for backward compatibility.
++	SessionIDLength V2RayXHTTPRange `json:"sessionIDLength,omitempty"`
++	SessionIDTable  string          `json:"sessionIDTable,omitempty"`
+ 	// SeqPlacement selects where the per-packet upload sequence number is carried
+ 	// in packet-up mode: path|query|header|cookie. Empty defaults to "path".
+ 	SeqPlacement string `json:"seq_placement,omitempty"`
+@@ -91,7 +94,7 @@ type V2RayXHTTPOptions struct {
+ 	// UplinkChunkSize is the "min-max" range (in base64 characters) of each
+ 	// header/cookie payload chunk. Empty selects a placement-dependent default
+ 	// (cookie 2048-3072, header 3000-4000, otherwise sc_max_each_post_bytes).
+-	UplinkChunkSize string `json:"uplink_chunk_size,omitempty"`
++	UplinkChunkSize V2RayXHTTPRange `json:"uplink_chunk_size,omitempty"`
+ 	// UplinkHTTPMethod is the HTTP method for upload requests (download is always
+ 	// GET). Empty defaults to "POST"; the value is upper-cased. "GET" is only
+ 	// valid in packet-up mode.
+@@ -121,11 +124,11 @@ type V2RayXHTTPOptions struct {
+ 	// ScMaxEachPostBytes is the "min-max" range bounding the size of a single
+ 	// packet-up upload POST (the split threshold). Empty defaults to
+ 	// "1000000-1000000".
+-	ScMaxEachPostBytes string `json:"sc_max_each_post_bytes,omitempty"`
++	ScMaxEachPostBytes V2RayXHTTPRange `json:"sc_max_each_post_bytes,omitempty"`
+ 	// ScMinPostsIntervalMs is the "min-max" range (milliseconds) of the minimum
+ 	// delay between successive packet-up upload POSTs (anti-burst). Empty defaults
+ 	// to "30-30".
+-	ScMinPostsIntervalMs string `json:"sc_min_posts_interval_ms,omitempty"`
++	ScMinPostsIntervalMs V2RayXHTTPRange `json:"sc_min_posts_interval_ms,omitempty"`
+ 
+ 	// ---- legacy / accepted-but-ignored -------------------------------------
+ 
+@@ -151,7 +154,7 @@ type V2RayXHTTPOptions struct {
+ 	// the stream-up response). The client sets no such interval and does not strip
+ 	// server-injected keepalive padding from the stream-up download — verify against
+ 	// the target server if it emits any.
+-	ScStreamUpServerSecs string `json:"sc_stream_up_server_secs,omitempty"`
++	ScStreamUpServerSecs V2RayXHTTPRange `json:"sc_stream_up_server_secs,omitempty"`
+ }
+ 
+ // V2RayXHTTPXmuxOptions configures XHTTP connection reuse ("XMUX"): how many
+diff --git a/option/v2ray_xhttp_range.go b/option/v2ray_xhttp_range.go
+new file mode 100644
+index 00000000..518db6ea
+--- /dev/null
++++ b/option/v2ray_xhttp_range.go
+@@ -0,0 +1,44 @@
++package option
++
++import (
++	"strconv"
++	"strings"
++
++	"github.com/sagernet/sing-box/schema"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/json"
++)
++
++// V2RayXHTTPRange accepts the range spellings used by both sing-box-lx and
++// native Xray subscriptions. Strings keep their canonical "min-max" form;
++// bare numbers become single-value ranges. Zero means unspecified.
++type V2RayXHTTPRange string
++
++func (r V2RayXHTTPRange) MarshalJSON() ([]byte, error) {
++	return json.Marshal(string(r))
++}
++
++func (r *V2RayXHTTPRange) UnmarshalJSON(content []byte) error {
++	var stringValue string
++	if err := json.Unmarshal(content, &stringValue); err == nil {
++		*r = V2RayXHTTPRange(strings.TrimSpace(stringValue))
++		return nil
++	}
++	var numberValue int
++	if err := json.Unmarshal(content, &numberValue); err != nil {
++		return E.New("invalid XHTTP range: expected \"min-max\" or a number")
++	}
++	if numberValue == 0 {
++		*r = ""
++	} else {
++		*r = V2RayXHTTPRange(strconv.Itoa(numberValue))
++	}
++	return nil
++}
++
++// DescribeSchema keeps `sing-box schema` from aborting on this custom JSON type.
++func (r V2RayXHTTPRange) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
++	return builder.Define("V2RayXHTTPRange", func() (*schema.Node, error) {
++		return schema.AnyOf(schema.StringNode(), schema.IntegerNode()), nil
++	})
++}
+diff --git a/option/v2ray_xhttp_range_test.go b/option/v2ray_xhttp_range_test.go
+new file mode 100644
+index 00000000..e2f251f8
+--- /dev/null
++++ b/option/v2ray_xhttp_range_test.go
+@@ -0,0 +1,19 @@
++package option
++
++import (
++	"github.com/sagernet/sing/common/json"
++	"testing"
++)
++
++func TestLampaXHTTPRangeCompatibility(t *testing.T) {
++	for _, tc := range []struct{ raw, want string }{{`"8-12"`, "8-12"}, {`12`, "12"}, {`0`, ""}} {
++		var value V2RayXHTTPRange
++		if err := json.Unmarshal([]byte(tc.raw), &value); err != nil || string(value) != tc.want {
++			t.Fatalf("%s: value=%q err=%v", tc.raw, value, err)
++		}
++	}
++	var value V2RayXHTTPRange
++	if err := json.Unmarshal([]byte(`{}`), &value); err == nil {
++		t.Fatal("object range accepted")
++	}
++}
+diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
+index d66a35c8..db03a57c 100644
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -51,6 +51,11 @@ type URLTest struct {
+ 	interruptExternalConnections bool
+ 	balancer                     *balancer // lx: SPEC 019 — nil for least_test (default)
+ 	failover                     bool      // lx: SPEC 116 — mode: failover
++	// lx:begin SPEC 054 — selected-node active health check.
++	activeCheckInterval time.Duration
++	activeCheckFailures uint8
++	// lx:end SPEC 054
++
+ }
+ 
+ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
+@@ -66,6 +71,10 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		return nil, E.New("urltest: balancer is only valid with mode: round_robin")
+ 	}
+ 	// lx: SPEC 116 — failover holds the working node until it fails.
++	// lx: legacy Lampa configs remain readable; do not restore unsafe passive liveness.
++	if options.PassiveCheck {
++		logger.Warn("urltest: legacy passive_check is ignored; use mode: failover for held-node checks")
++	}
+ 	failover := isFailoverMode(options)
+ 	if warnFailoverTolerance(failover, options) {
+ 		logger.Warn("urltest: tolerance is ignored in failover mode")
+@@ -84,6 +93,11 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		interruptExternalConnections: options.InterruptExistConnections,
+ 		balancer:                     balancer,
+ 		failover:                     failover,
++		// lx:begin SPEC 054 — selected-node active health check.
++		activeCheckInterval: time.Duration(options.ActiveCheckInterval),
++		activeCheckFailures: options.ActiveCheckFailures,
++		// lx:end SPEC 054
++
+ 	}
+ 	if len(outbound.tags) == 0 {
+ 		return nil, E.New("missing tags")
+@@ -105,10 +119,17 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections)
+ 		if err != nil {
+ 			return err
++
+ 		}
+ 		group.balancer = s.balancer // lx: SPEC 019 v2 — health-check drives the pool through it
+ 		group.groupTag = s.Tag()    // lx: SPEC 020 — probe gating needs the group's own tag
+-		group.failover = s.failover // lx: SPEC 116
++		group.failover = s.failover
++		// lx: Lampa selected-node health checks.
++		group.activeCheckInterval = s.activeCheckInterval
++		group.activeCheckFailures = s.activeCheckFailures
++		if group.activeCheckInterval > 0 && group.activeCheckFailures == 0 {
++			group.activeCheckFailures = 2
++		} // lx: SPEC 116
+ 		if s.balancer != nil {
+ 			// lx: SPEC 020 — a pool rebuild changes the active routing tree; invalidate
+ 			// the router's reachable cache. ctx captured here has the invalidator.
+@@ -395,7 +416,10 @@ type URLTestGroup struct {
+ 	failover                     bool                      // lx: SPEC 116 — set by URLTest.Start
+ 	lastTickRunEnd               atomic.Int64              // lx: SPEC 125 — end of the last non-forced probe run, UnixNano
+ 	failoverSlow                 atomic.Pointer[tagSet]    // lx: SPEC 126 — confirmed-slow held tags during a failover reselect
+-	reachability                 adapter.ReachabilityReporter
++	priorityActiveTag            common.TypedValue[string]
++	lastPriorityRecheck          common.TypedValue[time.Time]
++
++	reachability adapter.ReachabilityReporter
+ 	// lx: SPEC 054 — penalty failover (least_test): tag → счётчик отказов «путь
+ 	// мёртв»; сброс только доказательством жизни (успешный дайл / ответ на пробу).
+ 	// forcedRetestRunning + lastForcedRetest — уровень-триггер аварийного
+@@ -403,6 +427,14 @@ type URLTestGroup struct {
+ 	penalties           sync.Map
+ 	forcedRetestRunning atomic.Bool
+ 	lastForcedRetest    common.TypedValue[time.Time]
++	// lx:begin SPEC 054 — selected-node active health check.
++	activeTicker        *time.Ticker
++	activePauseCallback *list.Element[pause.Callback]
++	activeChecking      atomic.Bool
++	activeFailures      atomic.Uint32
++	activeCheckInterval time.Duration
++	activeCheckFailures uint8
++	// lx:end SPEC 054
+ }
+ 
+ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
+@@ -467,12 +499,16 @@ func (g *URLTestGroup) Touch() {
+ 	}
+ 	if g.ticker != nil {
+ 		g.lastActive.Store(time.Now())
++		g.startActiveCheckLocked()
+ 		return
+ 	}
+ 	ticker := time.NewTicker(g.interval)
+ 	g.ticker = ticker
+-	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
++	// lx: SPEC 054 — active-check groups retain their slow full sweep while
++	// screen-off; only the 30s selected-node ticker follows DevicePause.
++	g.pauseCallback = g.registerFullCheckTicker(ticker)
+ 	go g.loopCheck(ticker, g.close)
++	g.startActiveCheckLocked()
+ }
+ 
+ func (g *URLTestGroup) Close() error {
+@@ -486,12 +522,14 @@ func (g *URLTestGroup) Close() error {
+ 		g.cancel()
+ 	}
+ 	if g.ticker == nil {
++		g.stopActiveCheckLocked()
+ 		return nil
+ 	}
+ 	g.ticker.Stop()
+ 	g.ticker = nil
+ 	g.pause.UnregisterCallback(g.pauseCallback)
+ 	g.pauseCallback = nil
++	g.stopActiveCheckLocked()
+ 	close(g.close)
+ 	return nil
+ }
+@@ -620,7 +658,31 @@ func (g *URLTestGroup) testNodes(ctx context.Context, outbounds []adapter.Outbou
+ 	if !force { // lx: SPEC 125 — freshness from the previous tick run, not a fixed interval
+ 		return g.testNodesTick(ctx, outbounds)
+ 	}
+-	return urlTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, g.interval, force, g.penaltyReset)
++	return urlTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, g.interval, force, g.noteProbeAlive)
++}
++
++// noteProbeAlive records a successful probe and, for least_test, publishes the
++// first live node immediately. The rest of the batch keeps running; the final
++// pass still switches to a faster node when every probe has returned.
++func (g *URLTestGroup) noteProbeAlive(tag string) {
++	g.penaltyReset(tag)
++	if g.balancer != nil || g.failover {
++		return
++	}
++	detour, loaded := g.outbound.Outbound(tag)
++	if !loaded || detour == nil {
++		return
++	}
++	g.updateAccess.Lock()
++	defer g.updateAccess.Unlock()
++	if g.selectedOutboundTCP == nil && common.Contains(detour.Network(), N.NetworkTCP) {
++		g.selectedOutboundTCP = detour
++		g.logger.Info("urltest: using ", tag, " while the rest are still measured")
++	}
++	if g.selectedOutboundUDP == nil && common.Contains(detour.Network(), N.NetworkUDP) {
++		g.selectedOutboundUDP = detour
++	}
++
+ }
+ 
+ type urlTestResult struct {
+@@ -919,9 +981,64 @@ func (g *URLTestGroup) balancePoolFirstLive(ctx context.Context, size int) map[s
+ 		}
+ 	}
+ 	g.balancer.setSlots(next)
++	g.maybePriorityFailback(ctx, result)
+ 	return result
+ }
+ 
++// maybePriorityFailback periodically probes only the nodes that precede the active
++// pool=1 occupant in config order. The first live one wins, restoring strict priority
++// without waking lower-priority nodes or turning every normal health cycle into a full test.
++func (g *URLTestGroup) maybePriorityFailback(ctx context.Context, result map[string]uint16) {
++	interval := g.balancer.priorityRecheckInterval
++	if interval <= 0 {
++		return
++	}
++	pool := g.balancer.poolTags()
++	if len(pool) != 1 || pool[0] == "" {
++		return
++	}
++	activeTag := pool[0]
++	activeIndex := -1
++	for i, outbound := range g.outbounds {
++		if outbound.Tag() == activeTag {
++			activeIndex = i
++			break
++		}
++	}
++	if activeIndex <= 0 {
++		g.priorityActiveTag.Store(activeTag)
++		g.lastPriorityRecheck.Store(priorityTimeNow())
++		return
++	}
++	lastTag := g.priorityActiveTag.Load()
++	lastCheck := g.lastPriorityRecheck.Load()
++	if lastTag != activeTag || lastCheck.IsZero() {
++		// Start the failback clock when a lower-priority node takes over. Do not
++		// immediately probe the route that has just failed.
++		g.priorityActiveTag.Store(activeTag)
++		g.lastPriorityRecheck.Store(priorityTimeNow())
++		return
++	}
++	if priorityTimeNow().Sub(lastCheck) < interval {
++		return
++	}
++	g.lastPriorityRecheck.Store(priorityTimeNow())
++	tested := g.testNodes(ctx, g.outbounds[:activeIndex], true)
++	for tag, delay := range tested {
++		result[tag] = delay
++	}
++	for _, outbound := range g.outbounds[:activeIndex] {
++		if _, live := tested[outbound.Tag()]; !live {
++			continue
++		}
++		g.balancer.setSlots([]string{outbound.Tag()})
++		g.priorityActiveTag.Store(outbound.Tag())
++		g.lastPriorityRecheck.Store(priorityTimeNow())
++		g.logger.Info("urltest priority: failed back to ", outbound.Tag())
++		return
++	}
++}
++
+ // balancePoolTolerant (pool_tolerance > 0): test all nodes, then pick the top-`size` by delay,
+ // replacing a pool member only when an outside node beats it by more than the tolerance.
+ func (g *URLTestGroup) balancePoolTolerant(ctx context.Context, size int) map[string]uint16 {
+diff --git a/protocol/group/urltest_active_health_lx.go b/protocol/group/urltest_active_health_lx.go
+new file mode 100644
+index 00000000..5083969d
+--- /dev/null
++++ b/protocol/group/urltest_active_health_lx.go
+@@ -0,0 +1,158 @@
++package group
++
++// lx: SPEC 054 — cheap selected-node health checks for least_test.
++
++import (
++	"context"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/urltest"
++	C "github.com/sagernet/sing-box/constant"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/x/list"
++	"github.com/sagernet/sing/service/pause"
++)
++
++const activeCheckRetryDelay = 3 * time.Second
++
++func (g *URLTestGroup) registerFullCheckTicker(ticker *time.Ticker) *list.Element[pause.Callback] {
++	if g.activeCheckInterval <= 0 {
++		return pause.RegisterTicker(g.pause, ticker, g.interval, nil)
++	}
++	if g.pause.IsNetworkPaused() {
++		ticker.Stop()
++	}
++	return g.pause.RegisterCallback(func(event int) {
++		switch event {
++		case pause.EventNetworkPause:
++			ticker.Stop()
++		case pause.EventNetworkWake:
++			ticker.Reset(g.interval)
++		}
++	})
++}
++
++func (g *URLTestGroup) startActiveCheckLocked() {
++	if g.balancer != nil || g.activeCheckInterval <= 0 || g.activeTicker != nil {
++		return
++	}
++	ticker := time.NewTicker(g.activeCheckInterval)
++	g.activeTicker = ticker
++	g.activePauseCallback = pause.RegisterTicker(g.pause, ticker, g.activeCheckInterval, func() {
++		go g.checkActiveOutbound()
++	})
++	go g.loopActiveCheck(ticker, g.close)
++}
++
++func (g *URLTestGroup) stopActiveCheckLocked() {
++	if g.activeTicker != nil {
++		g.activeTicker.Stop()
++		g.activeTicker = nil
++	}
++	if g.activePauseCallback != nil {
++		g.pause.UnregisterCallback(g.activePauseCallback)
++		g.activePauseCallback = nil
++	}
++}
++
++func (g *URLTestGroup) loopActiveCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
++	for {
++		select {
++		case <-closeChan:
++			return
++		case <-ticker.C:
++			g.checkActiveOutbound()
++		}
++	}
++}
++
++func (g *URLTestGroup) activelyUsed() bool {
++	last := g.lastActive.Load()
++	if last.IsZero() {
++		return false
++	}
++	window := 2 * time.Minute
++	if candidate := 2 * g.activeCheckInterval; candidate > window {
++		window = candidate
++	}
++	return time.Since(last) <= window
++}
++
++func (g *URLTestGroup) checkActiveOutbound() {
++	if (g.pause != nil && g.pause.IsPaused()) || !g.activelyUsed() || !g.activeChecking.CompareAndSwap(false, true) {
++		return
++	}
++	defer g.activeChecking.Store(false)
++
++	g.access.Lock()
++	selected := g.selectedOutboundTCP
++	g.access.Unlock()
++	if selected == nil {
++		return
++	}
++	realTag := RealTag(g.outbound, selected)
++	probe, loaded := g.outbound.Outbound(realTag)
++	if !loaded {
++		return
++	}
++	testCtx, cancel := context.WithTimeout(g.ctx, C.TCPTimeout)
++	delay, err := urltest.URLTest(testCtx, g.link, probe)
++	cancel()
++	if err == nil {
++		g.activeFailures.Store(0)
++		g.penaltyReset(realTag)
++		g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{Time: time.Now(), Delay: delay})
++		g.logger.Debug("urltest active outbound ", selected.Tag(), " available: ", delay, "ms")
++		return
++	}
++
++	failures := g.activeFailures.Add(1)
++	g.logger.Warn("urltest active outbound ", selected.Tag(), " failed (", failures, "/", g.activeCheckFailures, "): ", err)
++	if failures < uint32(g.activeCheckFailures) {
++		go func(expected adapter.Outbound) {
++			select {
++			case <-g.ctx.Done():
++				return
++			case <-time.After(activeCheckRetryDelay):
++			}
++			g.access.Lock()
++			unchanged := g.selectedOutboundTCP == expected
++			g.access.Unlock()
++			if unchanged {
++				g.checkActiveOutbound()
++			}
++		}(selected)
++		return
++	}
++
++	g.activeFailures.Store(0)
++	g.history.DeleteURLTestHistory(realTag)
++	g.penaltyAdd(realTag)
++	g.failoverActiveOutbound(selected)
++	go g.CheckOutbounds(g.ctx, true)
++}
++
++func (g *URLTestGroup) failoverActiveOutbound(failed adapter.Outbound) {
++	fallback := g.penaltyBest(N.NetworkTCP, RealTag(g.outbound, failed))
++	if fallback == nil {
++		return
++	}
++	g.access.Lock()
++	changed := false
++	if g.selectedOutboundTCP == failed {
++		g.selectedOutboundTCP = fallback
++		changed = true
++	}
++	if g.selectedOutboundUDP == failed && supportsNetwork(fallback, N.NetworkUDP) {
++		g.selectedOutboundUDP = fallback
++		changed = true
++	}
++	g.access.Unlock()
++	if !changed {
++		return
++	}
++	g.logger.Warn("urltest active check: switched from ", failed.Tag(), " to ", fallback.Tag())
++	g.interruptGroup.Interrupt(g.interruptExternalConnections)
++	invalidateReachability(g.ctx)
++}
+diff --git a/protocol/group/urltest_balance_lx.go b/protocol/group/urltest_balance_lx.go
+index 2c2482c4..2fc57215 100644
+--- a/protocol/group/urltest_balance_lx.go
++++ b/protocol/group/urltest_balance_lx.go
+@@ -6,6 +6,7 @@ import (
+ 	"strconv"
+ 	"sync"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	C "github.com/sagernet/sing-box/constant"
+@@ -33,11 +34,14 @@ type slot struct {
+ 	tag string
+ }
+ 
++var priorityTimeNow = time.Now
++
+ // balancer holds the per-group round_robin state. nil for least_test.
+ type balancer struct {
+-	poolSize      int      // target slot count (config pool, before min(pool,nodes))
+-	poolTolerance uint16   // ms; 0 = first-live-fill, > 0 = top-N-by-delay with eviction threshold
+-	stickyHash    []string // sticky key components; empty → no stickiness (counter rotation)
++	poolSize                int           // target slot count (config pool, before min(pool,nodes))
++	poolTolerance           uint16        // ms; 0 = first-live-fill, > 0 = top-N-by-delay with eviction threshold
++	priorityRecheckInterval time.Duration // pool=1 first-live: cadence for probing nodes before the active one
++	stickyHash              []string      // sticky key components; empty → no stickiness (counter rotation)
+ 
+ 	access  sync.Mutex // guards slots
+ 	slots   []slot     // the pool; len == min(poolSize, available nodes), index = fixed slot number
+@@ -136,7 +140,20 @@ func newBalancer(options option.URLTestOutboundOptions) (*balancer, error) {
+ 		}
+ 		poolTolerance = bo.PoolTolerance
+ 	}
+-	return &balancer{poolSize: pool, poolTolerance: poolTolerance, stickyHash: stickyHash}, nil
++	var priorityRecheckInterval time.Duration
++	if bo != nil {
++		priorityRecheckInterval = time.Duration(bo.PriorityRecheckInterval)
++		if priorityRecheckInterval < 0 {
++			return nil, E.New("urltest balancer.priority_recheck_interval must be positive")
++		}
++		if priorityRecheckInterval > 0 && (pool != 1 || poolTolerance != 0) {
++			return nil, E.New("urltest balancer.priority_recheck_interval requires pool: 1 and pool_tolerance: 0")
++		}
++	}
++	return &balancer{
++		poolSize: pool, poolTolerance: poolTolerance, stickyHash: stickyHash,
++		priorityRecheckInterval: priorityRecheckInterval,
++	}, nil
+ }
+ 
+ // pick selects one node for this connection from the current pool. fallback is returned
+diff --git a/protocol/group/urltest_failover_lx_test.go b/protocol/group/urltest_failover_lx_test.go
+index 49782342..f847ee95 100644
+--- a/protocol/group/urltest_failover_lx_test.go
++++ b/protocol/group/urltest_failover_lx_test.go
+@@ -388,8 +388,8 @@ func TestFailover_config(t *testing.T) {
+ 	}
+ 
+ 	var decoded option.URLTestOutboundOptions
+-	if err := json.UnmarshalContextDisallowUnknownFields(context.Background(), []byte(`{"outbounds":["a"],"passive_check":true}`), &decoded); err == nil {
+-		t.Fatal("passive_check must be rejected as an unknown field")
++	if err := json.UnmarshalContextDisallowUnknownFields(context.Background(), []byte(`{"outbounds":["a"],"passive_check":true}`), &decoded); err != nil {
++		t.Fatalf("Lampa legacy passive_check must remain readable: %v", err)
+ 	}
+ }
+ 
+diff --git a/protocol/group/urltest_lampa_custom_test.go b/protocol/group/urltest_lampa_custom_test.go
+new file mode 100644
+index 00000000..1e762591
+--- /dev/null
++++ b/protocol/group/urltest_lampa_custom_test.go
+@@ -0,0 +1,75 @@
++package group
++
++import (
++	"context"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++	"testing"
++	"time"
++)
++
++func TestLampaPriorityFailback(t *testing.T) {
++	a := &testDialNode{tag: "a", addr: "server"}
++	b := &testDialNode{tag: "b", addr: "server"}
++	g := newPoolTestGroup(t, context.Background(), []*testDialNode{a, b}, 1)
++	g.balancer.priorityRecheckInterval = time.Minute
++	g.balancer.setSlots([]string{"b"})
++	old := priorityTimeNow
++	now := time.Now()
++	priorityTimeNow = func() time.Time { return now }
++	defer func() { priorityTimeNow = old }()
++	result := map[string]uint16{}
++	g.maybePriorityFailback(context.Background(), result)
++	if got := g.balancer.poolTags()[0]; got != "b" {
++		t.Fatalf("failed back before interval: %s", got)
++	}
++	now = now.Add(time.Minute)
++	g.maybePriorityFailback(context.Background(), result)
++	if got := g.balancer.poolTags()[0]; got != "a" {
++		t.Fatalf("did not restore priority: %s", got)
++	}
++}
++
++func TestLampaPriorityRequiresSingleFirstLivePool(t *testing.T) {
++	_, err := newBalancer(option.URLTestOutboundOptions{Mode: C.URLTestModeRoundRobin, Balancer: &option.URLTestBalancerOptions{Pool: 2, PriorityRecheckInterval: badoption.Duration(time.Minute)}})
++	if err == nil {
++		t.Fatal("priority accepted for multi-slot pool")
++	}
++}
++
++func TestLampaFirstProbeDoesNotOverrideFailoverSelection(t *testing.T) {
++	a := &testDialNode{tag: "a", addr: "server"}
++	g := newPoolTestGroup(t, context.Background(), []*testDialNode{a}, 1)
++	g.balancer = nil
++	g.noteProbeAlive("a")
++	if g.selectedOutboundTCP != a {
++		t.Fatal("first probe not published")
++	}
++	g.selectedOutboundTCP = nil
++	g.failover = true
++	g.noteProbeAlive("a")
++	if g.selectedOutboundTCP != nil {
++		t.Fatal("early selection changed failover semantics")
++	}
++}
++
++func TestLampaActiveCheckSwitchesDeadHeldNode(t *testing.T) {
++	a := &testDialNode{tag: "a", addr: "server"}
++	b := &testDialNode{tag: "b"}
++	g := newPoolTestGroup(t, context.Background(), []*testDialNode{a, b}, 1)
++	g.balancer = nil
++	g.activeCheckInterval = time.Second
++	g.activeCheckFailures = 1
++	g.lastActive.Store(time.Now())
++	g.selectedOutboundTCP = b
++	g.history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
++	g.checkActiveOutbound()
++	if g.selectedOutboundTCP != a {
++		t.Fatal("active check did not move away from dead node")
++	}
++	if g.history.LoadURLTestHistory("b") != nil {
++		t.Fatal("dead history survived")
++	}
++}
+diff --git a/protocol/group/urltest_tick_lx.go b/protocol/group/urltest_tick_lx.go
+index c03a383c..30a11139 100644
+--- a/protocol/group/urltest_tick_lx.go
++++ b/protocol/group/urltest_tick_lx.go
+@@ -32,7 +32,7 @@ func (g *URLTestGroup) testNodesTick(ctx context.Context, outbounds []adapter.Ou
+ 		lastEnd = time.Unix(0, nanos)
+ 	}
+ 	window := tickFreshWindow(g.interval, lastEnd, time.Now())
+-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, window, false, g.penaltyReset)
++	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, window, false, g.noteProbeAlive)
+ 	g.lastTickRunEnd.Store(time.Now().UnixNano())
+ 	return result
+ }
+diff --git a/transport/v2rayxhttp/client.go b/transport/v2rayxhttp/client.go
+index 16f5d930..85323204 100644
+--- a/transport/v2rayxhttp/client.go
++++ b/transport/v2rayxhttp/client.go
+@@ -96,29 +96,48 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
+ 		return nil, E.New("v2ray-xhttp: unknown mode: ", mode)
+ 	}
+ 
+-	paddingRange, err := parseRangeOr(options.XPaddingBytes, "x_padding_bytes", intRange{100, 1000})
++	paddingRange, err := parseRangeOr(string(options.XPaddingBytes), "x_padding_bytes", intRange{100, 1000})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
++	sessionTable := options.SessionTable
++	sessionLength := options.SessionLength
++	if sessionTable == "" {
++		sessionTable = options.SessionIDTable
++	}
++	if sessionLength == "" {
++		sessionLength = string(options.SessionIDLength)
++	}
++	// Xray subscriptions set either camelCase key and expect the other to
++	// default. Both empty still means the dashed-UUID session id.
++	if (options.SessionIDTable != "" || options.SessionIDLength != "") && (sessionTable == "" || sessionLength == "") {
++		if sessionTable == "" {
++			sessionTable = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
++		}
++		if sessionLength == "" {
++			sessionLength = "8-12"
++		}
++	}
++
+ 	meta, err := normalizeMeta(metaOptions{
+ 		SessionPlacement:     options.SessionPlacement,
+ 		SessionKey:           options.SessionKey,
+ 		SeqPlacement:         options.SeqPlacement,
+ 		SeqKey:               options.SeqKey,
+-		SessionTable:         options.SessionTable,
+-		SessionLength:        options.SessionLength,
++		SessionTable:         sessionTable,
++		SessionLength:        sessionLength,
+ 		UplinkDataPlacement:  options.UplinkDataPlacement,
+ 		UplinkDataKey:        options.UplinkDataKey,
+-		UplinkChunkSize:      options.UplinkChunkSize,
++		UplinkChunkSize:      string(options.UplinkChunkSize),
+ 		UplinkHTTPMethod:     options.UplinkHTTPMethod,
+ 		XPaddingObfsMode:     options.XPaddingObfsMode,
+ 		XPaddingKey:          options.XPaddingKey,
+ 		XPaddingHeader:       options.XPaddingHeader,
+ 		XPaddingPlacement:    options.XPaddingPlacement,
+ 		XPaddingMethod:       options.XPaddingMethod,
+-		ScMaxEachPostBytes:   options.ScMaxEachPostBytes,
+-		ScMinPostsIntervalMs: options.ScMinPostsIntervalMs,
++		ScMaxEachPostBytes:   string(options.ScMaxEachPostBytes),
++		ScMinPostsIntervalMs: string(options.ScMinPostsIntervalMs),
+ 	}, mode)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/transport/v2rayxhttp/lampa_compat_test.go b/transport/v2rayxhttp/lampa_compat_test.go
+new file mode 100644
+index 00000000..e8f1e8c2
+--- /dev/null
++++ b/transport/v2rayxhttp/lampa_compat_test.go
+@@ -0,0 +1,31 @@
++//go:build with_xhttp
++
++package v2rayxhttp
++
++import (
++	"context"
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++	"testing"
++)
++
++func TestLampaCamelCaseSessionAndPathQuery(t *testing.T) {
++	ob, err := NewClient(context.Background(), nil, M.ParseSocksaddr("127.0.0.1:80"), option.V2RayXHTTPOptions{Mode: "packet-up", Path: "/api?key=value", SessionIDLength: "8-12", SessionIDTable: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", XPaddingBytes: "16-64"}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ob.Close()
++	c := ob.(*Client)
++	if c.path != "/api" || c.query != "key=value" {
++		t.Fatalf("upstream query fix lost: %q %q", c.path, c.query)
++	}
++	if c.meta.sessionTable != "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" || c.meta.sessionLength.min != 8 || c.meta.sessionLength.max != 12 {
++		t.Fatalf("session settings lost: %+v", c.meta)
++	}
++	for i := 0; i < 20; i++ {
++		id := c.newSessionID()
++		if len(id) < 8 || len(id) > 12 {
++			t.Fatalf("bad session ID: %q", id)
++		}
++	}
++}

@@ -11,15 +11,36 @@ public partial class App : System.Windows.Application
 {
     private const string ShutdownEventName = @"Local\Lampa.Desktop.ShutdownForUninstall";
     private const string StoppedEventName = @"Local\Lampa.Desktop.StoppedForUninstall";
+    private const string ShowEventName = @"Local\Lampa.Desktop.ShowWindow";
+    private EventWaitHandle? _showEvent;
+    private ConnectionHost? _connectionHost;
     private Mutex? _singleInstance;
     private EventWaitHandle? _shutdownEvent;
     private EventWaitHandle? _stoppedEvent;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.Contains("--connection-host"))
+        {
+            var dataIndex = Array.IndexOf(e.Args, "--test-data-directory");
+            if (dataIndex >= 0 && dataIndex + 1 < e.Args.Length)
+            {
+                Lampa.Desktop.Models.AppSettings.DataDirectoryOverride = System.IO.Path.GetFullPath(e.Args[dataIndex + 1]);
+                SystemProxy.SuppressChangesForTests = true;
+            }
+            LogStore.FileLabel = "host";
+            _singleInstance = new Mutex(true, @"Local\" + ConnectionHostProtocol.PipeName() + ".Owner", out var hostCreated);
+            if (!hostCreated) { Shutdown(); return; }
+            base.OnStartup(e);
+            _connectionHost = new ConnectionHost();
+            return;
+        }
+
         if (e.Args.Any(arg => arg.Equals("--shutdown-for-uninstall", StringComparison.OrdinalIgnoreCase)))
         {
             SignalRunningInstanceAndWait();
+            try { ConnectionHostProtocol.SendAsync(new HostRequest { Command = "shutdown" }, timeoutSeconds: 10).GetAwaiter().GetResult(); }
+            catch (Exception ex) when (ex is System.IO.IOException or OperationCanceledException) { }
             Shutdown();
             return;
         }
@@ -34,9 +55,12 @@ public partial class App : System.Windows.Application
         _singleInstance = new Mutex(true, "Lampa.Desktop.SingleInstance", out var created);
         if (!created)
         {
+            try { using var show = EventWaitHandle.OpenExisting(ShowEventName); show.Set(); }
+            catch (WaitHandleCannotBeOpenedException) { }
             Shutdown();
             return;
         }
+        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         base.OnStartup(e);
         _shutdownEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShutdownEventName);
         _stoppedEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StoppedEventName);
@@ -48,12 +72,15 @@ public partial class App : System.Windows.Application
             window.Hide();
             window.ShowInTaskbar = false;
         }
+        if (e.Args.Contains("--connect")) _ = window.ConnectFromCommandAsync();
         _ = Task.Run(() => WaitForUninstallSignal(window));
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _connectionHost?.Dispose();
         try { _stoppedEvent?.Set(); } catch { }
+        _showEvent?.Dispose();
         _shutdownEvent?.Dispose();
         _stoppedEvent?.Dispose();
         _singleInstance?.Dispose();
@@ -65,8 +92,16 @@ public partial class App : System.Windows.Application
     {
         try
         {
-            _shutdownEvent?.WaitOne();
-            Dispatcher.BeginInvoke(window.ExitApplicationForUninstall);
+            while (true)
+            {
+                var signal = WaitHandle.WaitAny([_shutdownEvent!, _showEvent!]);
+                if (signal == 0)
+                {
+                    Dispatcher.BeginInvoke(window.ExitApplicationForUninstall);
+                    return;
+                }
+                Dispatcher.BeginInvoke(window.ShowFromTray);
+            }
         }
         catch (ObjectDisposedException) { }
     }

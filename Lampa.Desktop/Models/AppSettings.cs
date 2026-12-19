@@ -10,7 +10,7 @@ public sealed class AppSettings
     public bool DesiredConnected { get; set; }
     public bool StartWithWindows { get; set; } = true;
     public bool AutoReconnect { get; set; } = true;
-    public bool PauseVpnOnSleep { get; set; } = true;
+    public bool KeepVpnCoreOnSleep { get; set; } = true;
     public bool UseTun { get; set; } = true;
     public int LocalHttpPort { get; set; } = 10809;
     public int ClashApiPort { get; set; } = 19090;
@@ -33,6 +33,11 @@ public sealed class AppSettings
     public string GeoIpUrl { get; set; } = "";
     public string GeoSiteUrl { get; set; } = "";
     public List<string> BypassApplications { get; set; } = [];
+    /// <summary>
+    /// false: checked apps go direct and everyone else follows the route.
+    /// true: only checked apps enter the route; every other process goes direct.
+    /// </summary>
+    public bool AppsOnlyThroughVpn { get; set; }
     public int ActivePriority { get; set; }
     public List<ProxyProfile> Profiles { get; set; } = [];
     public int SelectedProfile { get; set; }
@@ -62,7 +67,9 @@ public sealed class AppSettings
     /// <summary>Write compact access history (host + outbound) while connected.</summary>
     public bool AccessLogEnabled { get; set; } = true;
 
-    public static string DataDirectory => Path.Combine(
+    internal bool PersistRuntimeOnly { get; set; }
+    internal static string? DataDirectoryOverride { get; set; }
+    public static string DataDirectory => DataDirectoryOverride ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lampa");
     public static string SettingsPath => Path.Combine(DataDirectory, "settings.json");
 
@@ -102,8 +109,30 @@ public sealed class AppSettings
 
     public void Save()
     {
-        Directory.CreateDirectory(DataDirectory);
-        File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, JsonText.Indented));
+        // GUI and background host never replace the settings file concurrently.
+        using var mutex = new Mutex(false, @"Local\" + Services.ConnectionHostProtocol.PipeName() + ".Settings");
+        var acquired = false;
+        try
+        {
+            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+            catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired) throw new IOException("Не удалось дождаться записи настроек");
+            Directory.CreateDirectory(DataDirectory);
+            AppSettings saved = this;
+            if (PersistRuntimeOnly && File.Exists(SettingsPath))
+            {
+                saved = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath), JsonText.Indented) ?? this;
+                saved.DesiredConnected = DesiredConnected;
+                saved.ActivePriority = ActivePriority;
+                saved.LastProxyOutbound = LastProxyOutbound;
+                saved.LocalHttpPort = LocalHttpPort;
+                saved.ClashApiPort = ClashApiPort;
+            }
+            var temporary = SettingsPath + $".{Environment.ProcessId}.tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(saved, JsonText.Indented));
+            File.Move(temporary, SettingsPath, overwrite: true);
+        }
+        finally { if (acquired) mutex.ReleaseMutex(); }
     }
 }
 

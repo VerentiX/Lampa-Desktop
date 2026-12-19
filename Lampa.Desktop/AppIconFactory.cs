@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -21,8 +22,18 @@ internal static class AppIconFactory
     public static System.Drawing.Icon CreateTrayIcon(StatusKind status)
     {
         using var bitmap = CreateBitmap(32, status, forTray: true);
-        return System.Drawing.Icon.FromHandle(bitmap.GetHicon());
+        var handle = bitmap.GetHicon();
+        try
+        {
+            using var borrowed = System.Drawing.Icon.FromHandle(handle);
+            return (System.Drawing.Icon)borrowed.Clone();
+        }
+        finally { DestroyIcon(handle); }
     }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr handle);
 
     public static BitmapSource CreateWindowIcon()
     {

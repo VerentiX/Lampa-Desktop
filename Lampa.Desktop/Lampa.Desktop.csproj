@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup><InternalsVisibleTo Include="Lampa.Desktop.SmokeTest" /></ItemGroup>
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -8,9 +9,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Lampa</AssemblyName>
     <RootNamespace>Lampa.Desktop</RootNamespace>
-    <Version>1.0.18</Version>
-    <FileVersion>1.0.18.0</FileVersion>
-    <InformationalVersion>1.0.18</InformationalVersion>
+    <Version>1.0.25</Version>
+    <FileVersion>1.0.25.0</FileVersion>
+    <InformationalVersion>1.0.25</InformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\hottabych-genie-v2.ico</ApplicationIcon>
   </PropertyGroup>
@@ -26,4 +27,10 @@
     <Content Include="routing\except-ru.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="routing\whitelist.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="CopyConnectionHostLauncher" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetDir)Lampa.exe" DestinationFiles="$(TargetDir)Lampa.ConnectionHost.exe" Condition="Exists('$(TargetDir)Lampa.exe')" />
+  </Target>
+  <Target Name="PublishConnectionHostLauncher" AfterTargets="Publish">
+    <Copy SourceFiles="$(PublishDir)Lampa.exe" DestinationFiles="$(PublishDir)Lampa.ConnectionHost.exe" />
+  </Target>
 </Project>

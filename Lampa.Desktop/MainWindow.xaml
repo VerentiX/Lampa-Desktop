@@ -742,7 +742,7 @@
       </StackPanel>
     </ScrollViewer>
       <TextBlock x:Name="AppVersionText"
-                 Text="1.0.18"
+                 Text="1.0.19"
                  Foreground="#668EB5D2"
                  FontSize="12"
                  HorizontalAlignment="Right"
@@ -766,10 +766,15 @@
             <TextBlock Text="Маршрутизация" Foreground="White" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,0,0" />
           </DockPanel>
 
-          <Border Style="{StaticResource SettingsCard}" Padding="14,12">
-            <StackPanel Orientation="Horizontal">
-              <TextBlock Text="ⓘ" Foreground="#99FFFFFF" Margin="0,0,10,0" />
-              <TextBlock Text="Маршрутизация приложений не работает в режиме прокси"
+          <Border Style="{StaticResource SettingsCard}" Padding="14,12" Margin="0,0,0,10">
+            <StackPanel>
+              <Border Background="#B0060D16" CornerRadius="1" Padding="3" HorizontalAlignment="Left" Margin="0,0,0,10">
+                <StackPanel Orientation="Horizontal">
+                  <Button x:Name="AppsBypassModeBtn" Style="{StaticResource ModeToggleButton}" Content="В обход" Click="AppsBypassMode_Click" />
+                  <Button x:Name="AppsOnlyVpnModeBtn" Style="{StaticResource ModeToggleButton}" Content="Только VPN" Click="AppsOnlyVpnMode_Click" />
+                </StackPanel>
+              </Border>
+              <TextBlock Text="«В обход» — отмеченные мимо VPN, остальное по правилам. «Только VPN» — отмеченные через VPN, остальные напрямую. В режиме прокси список не действует."
                          Foreground="#99FFFFFF"
                          FontSize="13"
                          TextWrapping="Wrap" />
@@ -805,6 +810,18 @@
 
     <!-- Rules overlay -->
     <Grid Grid.Row="2" x:Name="RulesPage" Visibility="Collapsed" Background="{StaticResource CosmicBackground}">
+      <DockPanel LastChildFill="True">
+          <Button x:Name="SaveCustomRulesBtn"
+                  Content="Сохранить"
+                  Click="SaveCustomRules_Click"
+                  IsEnabled="False"
+                  Opacity="0.4"
+                  HorizontalAlignment="Stretch"
+                  Padding="16,12"
+                  Background="#42F58A"
+                  Foreground="#0B1725"
+                  FontWeight="SemiBold"
+                  Margin="24,8,24,16" DockPanel.Dock="Bottom" />
       <ScrollViewer VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Padding="24,20,24,24">
         <StackPanel MaxWidth="400">
           <DockPanel Margin="0,0,0,18">
@@ -851,6 +868,8 @@
                         Margin="8,0,0,0"
                         Click="AddCustomProxy_Click" />
               </Grid>
+              <Expander Header="Показать / скрыть список" IsExpanded="False" Foreground="#A9C3D6">
+              <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
               <ItemsControl x:Name="CustomProxyRulesList">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
@@ -871,6 +890,7 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
+              </ScrollViewer></Expander>
               <TextBlock x:Name="CustomProxyEmptyText"
                          Text="Пока пусто — сайт пойдёт через VPN"
                          Foreground="#55FFFFFF"
@@ -921,6 +941,8 @@
                         Margin="8,0,0,0"
                         Click="AddCustomDirect_Click" />
               </Grid>
+              <Expander Header="Показать / скрыть список" IsExpanded="False" Foreground="#A9C3D6">
+              <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
               <ItemsControl x:Name="CustomDirectRulesList">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
@@ -941,6 +963,7 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
+              </ScrollViewer></Expander>
               <TextBlock x:Name="CustomDirectEmptyText"
                          Text="Пока пусто — сайт пойдёт напрямую"
                          Foreground="#55FFFFFF"
@@ -959,19 +982,10 @@
             </StackPanel>
           </Border>
 
-          <Button x:Name="SaveCustomRulesBtn"
-                  Content="Сохранить"
-                  Click="SaveCustomRules_Click"
-                  IsEnabled="False"
-                  Opacity="0.4"
-                  HorizontalAlignment="Stretch"
-                  Padding="16,12"
-                  Background="#FFB300"
-                  Foreground="#1A0F08"
-                  FontWeight="SemiBold"
-                  Margin="0,8,0,0" />
+
         </StackPanel>
       </ScrollViewer>
+      </DockPanel>
     </Grid>
 
     <!-- Settings overlay -->
@@ -1016,8 +1030,8 @@
                         Content="Режим белых списков"
                         IsChecked="False"
                         Margin="0,2,0,10" />
-              <CheckBox x:Name="PauseOnSleepCheck" Content="Отключать VPN во время сна" IsChecked="True" Margin="0,2,0,10"
-                        Checked="PauseOnSleepCheck_Changed" Unchecked="PauseOnSleepCheck_Changed" />
+              <CheckBox x:Name="KeepCoreOnSleepCheck" Content="Оставлять ядро VPN запущенным во время сна" IsChecked="True" Margin="0,2,0,10"
+                        Checked="KeepCoreOnSleepCheck_Changed" Unchecked="KeepCoreOnSleepCheck_Changed" />
               <CheckBox x:Name="AutoReconnectCheck" Content="Восстанавливать после сна и смены сети" IsChecked="True" Margin="0,2,0,10" />
               <CheckBox x:Name="StartupCheck" Content="Запускать вместе с Windows" Margin="0,2,0,0" />
             </StackPanel>
@@ -1223,6 +1237,7 @@
       </DockPanel>
       <local:LogsPanel x:Name="LogsHost" Grid.Row="1" Margin="16,0,16,16" />
     </Grid>
+    <ContentControl x:Name="SplitAppsHost" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource CosmicBackground}" />
   </Grid>
   </Border>
 </Window>

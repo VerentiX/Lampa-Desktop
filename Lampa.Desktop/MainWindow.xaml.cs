@@ -39,17 +39,22 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Icon = AppIconFactory.CreateWindowIcon();
-        // Жёстко отключаем автоподъём туннеля при старте приложения.
-        // Иначе при совпадении условий (сеть/таймеры/старое значение в settings)
-        // ConnectionSupervisor может запустить EnsureConnectedAsync.
+        // Opening the interface does not start or stop the independent VPN host.
+        // Its existing connection is attached asynchronously below.
         _settings.DesiredConnected = false;
         _settings.AutoReconnect = true;
         // Пользовательский переключатель маршрутизации скрыт: приложение
         // всегда использует полный набор SRS-правил.
         _settings.UseFullBlockList = true;
-        _settings.Save();
         _connection = new ConnectionSupervisor(_settings);
-        _connection.StateChanged += (state, message) => Dispatcher.Invoke(() => RenderState(state, message));
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized) LogsHost.Deactivate();
+            else if (IsVisible && LogsPage.Visibility == Visibility.Visible)
+                LogsHost.Activate(_settings, _connection.Connections);
+        };
+        _connection.StateChanged += (state, message) =>
+            Dispatcher.BeginInvoke(() => { if (!_reallyClose) RenderState(state, message); });
         _connectionTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _connectionTimer.Tick += (_, _) => UpdateConnectionTimer();
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
@@ -59,7 +64,7 @@ public partial class MainWindow : Window
         CorePathBox.Text = _settings.CorePath;
         PortBox.Text = _settings.LocalHttpPort.ToString();
         AutoReconnectCheck.IsChecked = _settings.AutoReconnect;
-        PauseOnSleepCheck.IsChecked = _settings.PauseVpnOnSleep;
+        KeepCoreOnSleepCheck.IsChecked = _settings.KeepVpnCoreOnSleep;
         TunCheck.IsChecked = _settings.UseTun;
         StartupCheck.IsChecked = _settings.StartWithWindows;
         WhitelistModeCheck.IsChecked = _settings.WhitelistMode;
@@ -94,17 +99,17 @@ public partial class MainWindow : Window
         RenderSettingsUpdateButtons(_appUpdates.CurrentUi(_settings));
 
         _tray = new Forms.NotifyIcon { Text = "Lampa Desktop", Icon = AppIconFactory.CreateTrayIcon(AppIconFactory.StatusKind.Idle), Visible = true };
-        _tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
+        _tray.DoubleClick += (_, _) => Dispatcher.BeginInvoke(ShowFromTray);
         _tray.BalloonTipClicked += (_, _) => Dispatcher.BeginInvoke(async () =>
         {
             ShowFromTray();
             await ShowUpdatePromptIfNeededAsync(_appUpdates.CurrentUi(_settings), force: true);
         });
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("Открыть", null, (_, _) => Dispatcher.Invoke(ShowFromTray));
+        menu.Items.Add("Открыть", null, (_, _) => Dispatcher.BeginInvoke(ShowFromTray));
         menu.Items.Add("Подключить", null, async (_, _) => await _connection.ConnectAsync());
         menu.Items.Add("Отключить", null, async (_, _) => await _connection.DisconnectAsync());
-        menu.Items.Add("Выход", null, (_, _) => Dispatcher.Invoke(ExitApplication));
+        menu.Items.Add("Выход", null, (_, _) => Dispatcher.BeginInvoke(ExitApplication));
         _tray.ContextMenuStrip = menu;
 
         Loaded += async (_, _) =>
@@ -193,6 +198,7 @@ public partial class MainWindow : Window
         _settings.CustomDirectDomains = [.. _draftDirectDomains];
         _settings.Save();
         RefreshCustomRulesUI();
+        ShowPage("home");
         if (_isConnected) await RestartTunnelAsync();
     }
 
@@ -257,6 +263,11 @@ public partial class MainWindow : Window
             RenderState(ConnectionState.Connecting, "Подключаемся…");
             await Task.Yield();
             await _connection.ConnectAsync();
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException)
+        {
+            LogStore.Instance.WriteApp(AppLogLevel.Warn, $"power-command: {ex.GetType().Name}");
+            RenderState(_connection.State, "Фоновый процесс VPN не подтвердил операцию");
         }
         finally
         {
@@ -382,7 +393,7 @@ public partial class MainWindow : Window
         if (int.TryParse(PortBox.Text, out var port) && port is > 1024 and < 65534)
             _settings.LocalHttpPort = port;
         _settings.AutoReconnect = AutoReconnectCheck.IsChecked == true;
-        _settings.PauseVpnOnSleep = PauseOnSleepCheck.IsChecked == true;
+        _settings.KeepVpnCoreOnSleep = KeepCoreOnSleepCheck.IsChecked == true;
         _settings.UseTun = TunCheck.IsChecked == true;
         _settings.StartWithWindows = StartupCheck.IsChecked == true;
         var whitelistModeChanged = _settings.WhitelistMode != (WhitelistModeCheck.IsChecked == true);
@@ -401,11 +412,12 @@ public partial class MainWindow : Window
         if ((whitelistModeChanged || previousLevel != _settings.LogLevel) && _isConnected) _ = RestartTunnelAsync();
     }
 
-    private void PauseOnSleepCheck_Changed(object sender, RoutedEventArgs e)
+    private void KeepCoreOnSleepCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (!_settingsUiReady) return;
-        _settings.PauseVpnOnSleep = PauseOnSleepCheck.IsChecked == true;
+        _settings.KeepVpnCoreOnSleep = KeepCoreOnSleepCheck.IsChecked == true;
         _settings.Save();
+        _connection.NotifyLogSettingsChanged();
     }
 
     private void SubscriptionIntervalSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -579,15 +591,23 @@ public partial class MainWindow : Window
 
     private void ChooseBypassApps_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new ProcessPickerWindow(_settings.BypassApplications) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-        _settings.BypassApplications = dialog.SelectedPaths
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(Path.GetFileName)
-            .ToList();
-        _settings.Save();
-        RenderBypassApps();
-        StatusHint.Text = "Список приложений обновлён";
+        ShowPage("apps");
+        if (SplitAppsHost.Content is not null) return;
+        var picker = new ProcessPickerWindow(_settings.BypassApplications, _settings.AppsOnlyThroughVpn);
+        SplitAppsHost.Content = picker;
+        picker.Completed += async saved =>
+        {
+            if (saved)
+            {
+                _settings.BypassApplications = picker.SelectedPaths;
+                _settings.AppsOnlyThroughVpn = picker.AppsOnlyThroughVpn;
+                _settings.Save();
+                RenderBypassApps();
+            }
+            ShowPage("home");
+            SplitAppsHost.Content = null;
+            if (saved && _isConnected) await RestartTunnelAsync();
+        };
     }
 
     private void ClearBypassApps_Click(object sender, RoutedEventArgs e)
@@ -603,16 +623,41 @@ public partial class MainWindow : Window
     private void RenderBypassApps()
     {
         var count = _settings.BypassApplications.Count;
-        BypassSummaryText.Text = count == 0 ? "Все приложения через VPN" : $"{count} приложений в обход";
-        BypassAppsText.Text = count == 0
+        BypassSummaryText.Text = count == 0
+            ? "Все приложения через VPN"
+            : _settings.AppsOnlyThroughVpn
+                ? $"Только {count} через VPN"
+                : $"{count} приложений в обход";
+        var names = count == 0
             ? "Приложения не выбраны"
             : string.Join("\n", _settings.BypassApplications.Select(Path.GetFileName));
+        BypassAppsText.Text = _settings.AppsOnlyThroughVpn && count > 0
+            ? "Только через VPN:\n" + names
+            : names;
+        AppsBypassModeBtn.Tag = _settings.AppsOnlyThroughVpn ? null : "active";
+        AppsOnlyVpnModeBtn.Tag = _settings.AppsOnlyThroughVpn ? "active" : null;
+    }
+
+    private async void AppsBypassMode_Click(object sender, RoutedEventArgs e) =>
+        await SetAppsOnlyThroughVpnAsync(false);
+
+    private async void AppsOnlyVpnMode_Click(object sender, RoutedEventArgs e) =>
+        await SetAppsOnlyThroughVpnAsync(true);
+
+    private async Task SetAppsOnlyThroughVpnAsync(bool onlyThroughVpn)
+    {
+        if (_settings.AppsOnlyThroughVpn == onlyThroughVpn) return;
+        _settings.AppsOnlyThroughVpn = onlyThroughVpn;
+        _settings.Save();
+        RenderBypassApps();
+        StatusHint.Text = onlyThroughVpn ? "Только отмеченные приложения через VPN" : "Отмеченные приложения в обход VPN";
+        if (_isConnected) await RestartTunnelAsync();
     }
 
     private void RenderState(ConnectionState state, string message)
     {
         var active = state == ConnectionState.Connected;
-        var sessionUp = state is ConnectionState.Connected or ConnectionState.Connecting or ConnectionState.Recovering;
+        var sessionUp = state is ConnectionState.Connected or ConnectionState.Connecting or ConnectionState.Recovering or ConnectionState.Degraded;
         _isConnected = sessionUp;
         StatusBadgeText.Text = state switch
         {
@@ -621,6 +666,7 @@ public partial class MainWindow : Window
             ConnectionState.Recovering => ":: ВОССТАНОВЛЕНИЕ... ::",
             ConnectionState.Paused => ":: ПАУЗА ::",
             ConnectionState.Error => ":: ОШИБКА ::",
+            ConnectionState.Degraded => ":: СВЯЗЬ НЕ ПОДТВЕРЖДЕНА ::",
             _ => ":: НЕ В СЕТИ ::"
         };
         var busy = state is ConnectionState.Connecting or ConnectionState.Recovering;
@@ -632,8 +678,9 @@ public partial class MainWindow : Window
         PowerButton.Background = Brush(active ? "#FF9D1C" : busy ? "#332414" : "#E0091320");
         PowerButton.BorderBrush = Brush(active ? "#FFD36A" : busy ? "#FF9D1C" : "#B058B8FF");
         PowerButton.Foreground = Brush(active ? "#07111D" : busy ? "#FF9D1C" : "#42F58A");
-        PowerButton.ToolTip = active ? "Отключить" : "Подключить";
-        if (active && _renderedState != ConnectionState.Connected)
+        PowerButton.ToolTip = _settings.DesiredConnected ? "Отключить" : "Подключить";
+        var stateChanged = _renderedState != state;
+        if (active && stateChanged)
             ((Storyboard)FindResource("PowerConnectedStoryboard")).Begin(this, true);
         _renderedState = state;
         _tray.Text = state switch
@@ -641,11 +688,17 @@ public partial class MainWindow : Window
             ConnectionState.Connected => "Lampa Desktop — подключено",
             ConnectionState.Paused => "Lampa Desktop — пауза на время сна",
             ConnectionState.Recovering => "Lampa Desktop — восстановление",
+            ConnectionState.Degraded => "Lampa Desktop — проверка связи не прошла",
             _ => "Lampa Desktop — отключено"
         };
-        _tray.Icon = AppIconFactory.CreateTrayIcon(state == ConnectionState.Error
-            ? AppIconFactory.StatusKind.Error
-            : active ? AppIconFactory.StatusKind.Connected : AppIconFactory.StatusKind.Idle);
+        if (stateChanged)
+        {
+            var previousIcon = _tray.Icon;
+            _tray.Icon = AppIconFactory.CreateTrayIcon(state == ConnectionState.Error
+                ? AppIconFactory.StatusKind.Error
+                : active ? AppIconFactory.StatusKind.Connected : AppIconFactory.StatusKind.Idle);
+            previousIcon?.Dispose();
+        }
 
         if (sessionUp)
         {
@@ -684,7 +737,9 @@ public partial class MainWindow : Window
         var route = !string.IsNullOrWhiteSpace(_connection.ActiveRouteName)
             ? _connection.ActiveRouteName
             : _settings.LastProxyOutbound;
-        SettingsCurrentConnectionText.Text = !_isConnected
+        SettingsCurrentConnectionText.Text = _renderedState == ConnectionState.Degraded
+            ? "Связь через VPN не подтверждена"
+            : !_isConnected
             ? "Не подключено"
             : string.IsNullOrWhiteSpace(route)
                 ? $"Подключено · P{_settings.ActivePriority}"
@@ -729,7 +784,7 @@ public partial class MainWindow : Window
         BlockedOnlyRouteBtn.IsEnabled = !_settings.UseFullBlockList;
         if (_settings.UseFullBlockList)
         {
-            RoutePolicyHint.Text = "Всё кроме России через VPN. Российские сайты — напрямую. Иностранное имя, включая YouTube, идёт через VPN, даже если адрес сервера российский. P5+: режим белых списков.";
+            RoutePolicyHint.Text = "Блокировки и проблемные сервисы (Google/YouTube, AI, Discord, Telegram, Meta, Twitter, GitHub) — через VPN. Остальное, включая магазины и их CDN, — напрямую. Пользовательские доменные правила имеют приоритет. P5+: белые списки.";
             return;
         }
         ExceptRuRouteBtn.Tag = _settings.RouteExceptRussia ? "active" : null;
@@ -770,6 +825,7 @@ public partial class MainWindow : Window
 
     private void ShowPage(string page)
     {
+        SplitAppsHost.Visibility = page == "apps" ? Visibility.Visible : Visibility.Collapsed;
         HomePage.Visibility = page == "home" ? Visibility.Visible : Visibility.Collapsed;
         RoutingPage.Visibility = page == "routing" ? Visibility.Visible : Visibility.Collapsed;
         RulesPage.Visibility = page == "rules" ? Visibility.Visible : Visibility.Collapsed;
@@ -870,7 +926,12 @@ public partial class MainWindow : Window
         _tray.ShowBalloonTip(1500, "Lampa Desktop", "Приложение продолжает работать в трее", Forms.ToolTipIcon.Info);
     }
 
-    private void ShowFromTray()
+    internal async Task ConnectFromCommandAsync()
+    {
+        try { await _connection.ConnectAsync(); }
+        catch (Exception ex) { RenderState(ConnectionState.Error, ex.Message); }
+    }
+    internal void ShowFromTray()
     {
         ShowInTaskbar = true;
         Show();
@@ -1081,10 +1142,11 @@ public partial class MainWindow : Window
         _lifetime.Cancel();
         _connectionTimer.Stop();
         _updateTimer.Stop();
-        await _connection.DisconnectAsync(false);
+        await _connection.ShutdownAsync();
         _connection.Dispose();
         _appUpdates.Dispose();
         _tray.Visible = false;
+        _tray.Icon?.Dispose();
         _tray.Dispose();
         System.Windows.Application.Current.Shutdown();
     }

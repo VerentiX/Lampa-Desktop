@@ -1,6 +1,23 @@
 using System.Text.Json.Nodes;
 using Lampa.Desktop.Services;
 
+if (args is ["--ui-tests"]) { UiRegressionTests.Run(); return; }
+
+if (args is ["--routing-tests"]) { RoutingTests.Run(); return; }
+
+if (args is ["--host-status"])
+{
+    var reply = await ConnectionHostProtocol.SendAsync(new(), timeoutSeconds: 5);
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new {
+        State = reply.State.ToString(), reply.HostPid, reply.CorePid, reply.DesiredConnected
+    }));
+    return;
+}
+if (args is ["--host-reliability-tests"]) { await HostReliabilityTests.RunAsync(); return; }
+if (args is ["--host-test-client", var testDirectory]) { await HostReliabilityTests.ClientAsync(testDirectory); return; }
+if (args is ["run", "-c", var fakeConfig]) { await HostReliabilityTests.FakeCoreAsync(fakeConfig); return; }
+if (args is ["--reliability-tests"]) { ReliabilityTests.Run(); return; }
+
 if (args.Length is < 1 or > 2) throw new ArgumentException("Pass a subscription URL and optionally a core path.");
 var result = await new SubscriptionService().DownloadAsync(args[0], CancellationToken.None);
 if (result.Profiles.Count == 0) throw new InvalidOperationException("No profiles parsed.");
@@ -34,24 +51,29 @@ foreach (var profile in result.Profiles)
         if (fullP0["log"]?["level"]?.GetValue<string>() != "warn" ||
             fullP0["log"]?["timestamp"]?.GetValue<bool>() != true)
             throw new Exception("Desktop config must default to warn-level logs");
-        if (fullP0["route"]?["final"]?.GetValue<string>() != "proxy" ||
-            fullP0["dns"]?["final"]?.GetValue<string>() != "dns-tunnel" ||
-            !fullRules.Any(x => x?["rule_set"]?.ToJsonString().Contains("roscom-category-ru") == true &&
-                                x?["rule_set"]?.ToJsonString().Contains("roscom-ip-direct") != true &&
-                                x?["outbound"]?.GetValue<string>() == "direct"))
-            throw new InvalidOperationException("Full P0 routing was not applied.");
-        var foreignNameIndex = fullRules.Select((rule, index) => (rule, index))
-            .FirstOrDefault(x => x.rule?["domain_regex"]?.ToJsonString().Contains("^.+") == true &&
-                                 x.rule?["outbound"]?.GetValue<string>() == "proxy").index;
-        var russianIpIndex = fullRules.Select((rule, index) => (rule, index))
-            .FirstOrDefault(x => x.rule?["rule_set"]?.ToJsonString().Contains("roscom-ip-direct") == true &&
-                                 x.rule?["outbound"]?.GetValue<string>() == "direct").index;
-        if (foreignNameIndex <= 0 || russianIpIndex <= foreignNameIndex)
-            throw new InvalidOperationException("Foreign names must reach the proxy before the Russian IP list.");
+        if (fullP0["route"]?["final"]?.GetValue<string>() != "direct" ||
+            fullP0["dns"]?["final"]?.GetValue<string>() != "dns-direct" ||
+            fullRules.Any(x => x?["domain_regex"] is not null) ||
+            !fullRules.Any(x => x?["rule_set"]?.ToJsonString().Contains("service-google") == true))
+            throw new InvalidOperationException("Full routing must proxy selected services and default direct.");
+        var gameBypass = JsonNode.Parse(SingBoxConfigBuilder.Build(profile, 10809, true, result.Metadata.ProfileRouting,
+            [@"C:\Games\Rust\RustClient.exe"], 0, useFullBlockList: true, routeExceptRussia: true))!.AsObject();
+        if (!gameBypass["route"]!["rules"]!.AsArray().Any(x =>
+                x?["process_path"]?.ToJsonString().Contains("RustClient.exe") == true &&
+                x?["invert"] is null &&
+                x?["outbound"]?.GetValue<string>() == "direct"))
+            throw new InvalidOperationException("Checked apps must be able to bypass the VPN.");
+        var onlyVpn = JsonNode.Parse(SingBoxConfigBuilder.Build(profile, 10809, true, result.Metadata.ProfileRouting,
+            [@"C:\Games\Rust\RustClient.exe"], 0, useFullBlockList: true, routeExceptRussia: true,
+            appsOnlyThroughVpn: true))!.AsObject();
+        var onlyRule = onlyVpn["route"]!["rules"]!.AsArray().FirstOrDefault(x =>
+            x?["process_path"]?.ToJsonString().Contains("RustClient.exe") == true);
+        if (onlyRule?["invert"]?.GetValue<bool>() != true || onlyRule?["outbound"]?.GetValue<string>() != "direct")
+            throw new InvalidOperationException("Only-VPN mode must send every other process direct.");
         var resolveIndex = fullRules.Select((rule, index) => (rule, index))
             .FirstOrDefault(x => x.rule?["action"]?.GetValue<string>() == "resolve").index;
         if (resolveIndex <= 0 || !fullRules.Skip(resolveIndex + 1)
-                .Any(x => x?["rule_set"]?.ToJsonString().Contains("roscom-ip-direct") == true))
+                .Any(x => x?["rule_set"]?.ToJsonString().Contains("ru-blocked-ip") == true))
             throw new InvalidOperationException("IPIfNonMatch retry pass was not generated.");
 
         var custom = JsonNode.Parse(SingBoxConfigBuilder.Build(profile, 10809, true, result.Metadata.ProfileRouting,
@@ -69,7 +91,7 @@ foreach (var profile in result.Profiles)
             [], 0, useFullBlockList: false, routeExceptRussia: true))!.AsObject();
         if (fastP0["route"]?["final"]?.GetValue<string>() != "proxy" ||
             fastP0["dns"]?["final"]?.GetValue<string>() != "dns-tunnel" ||
-            fastP0["route"]!["rules"]!.AsArray().Any(x => x?["rule_set"]?.ToJsonString().Contains("ru-blocked") == true))
+            !fastP0["route"]!["rules"]!.AsArray().Any(x => x?["rule_set"]?.ToJsonString().Contains("ru-blocked") == true))
             throw new InvalidOperationException("Fast P0 routing changed unexpectedly.");
 
         var p5 = JsonNode.Parse(SingBoxConfigBuilder.Build(profile, 10809, true, result.Metadata.ProfileRouting,
@@ -85,7 +107,7 @@ foreach (var profile in result.Profiles)
                 @"(?:^|[^a-z0-9])p0*(?:[5-9]|\d{2,})(?=[^0-9]|$)",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
             throw new InvalidOperationException("Whitelist mode off still contains P5+ outbounds.");
-        if (p0Only["route"]?["final"]?.GetValue<string>() != "proxy" ||
+        if (p0Only["route"]?["final"]?.GetValue<string>() != "direct" ||
             p0Only["route"]!["rules"]!.AsArray().Any(x => x?["rule_set"]?.ToJsonString().Contains("lampa-sber") == true))
             throw new InvalidOperationException("Whitelist mode off retained P5 routing policy.");
 

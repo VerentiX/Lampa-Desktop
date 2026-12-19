@@ -19,6 +19,7 @@ public enum AppLogLevel
 
 public sealed class LogEntry
 {
+    public long Sequence { get; set; }
     public required DateTimeOffset Time { get; init; }
     public required AppLogLevel Level { get; init; }
     public required string Source { get; init; }
@@ -33,6 +34,8 @@ public sealed class LogEntry
 public sealed class LogStore : IDisposable
 {
     public const int UiCap = 1200;
+    internal static string FileLabel { get; set; } = "";
+    private long _sequence;
     private const int MaxFileBytes = 20 * 1024 * 1024;
     private const int MaxFolderBytes = 150 * 1024 * 1024;
     private static readonly Regex Ansi = new(@"\x1B\[[0-9;]*m", RegexOptions.Compiled);
@@ -142,6 +145,8 @@ public sealed class LogStore : IDisposable
         Enqueue(new LogEntry { Time = DateTimeOffset.Now, Level = AppLogLevel.Info, Source = "access", Message = message.Trim() });
     }
 
+    internal void ImportRemote(LogEntry entry) => Accept(entry);
+
     public IReadOnlyList<LogEntry> Snapshot() => _ui.ToArray();
 
     public void AddListener() => Interlocked.Increment(ref _listeners);
@@ -188,7 +193,11 @@ public sealed class LogStore : IDisposable
         _lifetime.Dispose();
     }
 
-    private void Enqueue(LogEntry entry) => _queue.Writer.TryWrite(entry);
+    private void Enqueue(LogEntry entry)
+    {
+        entry.Sequence = Interlocked.Increment(ref _sequence);
+        _queue.Writer.TryWrite(entry);
+    }
 
     private async Task PumpAsync()
     {
@@ -268,6 +277,7 @@ public sealed class LogStore : IDisposable
 
     private StreamWriter OpenWriter(string prefix)
     {
+        if (!string.IsNullOrEmpty(FileLabel)) prefix += "-" + FileLabel;
         var path = Path.Combine(DirectoryPath, $"{prefix}-{DateTime.Now:yyyy-MM-dd}.log");
         if (File.Exists(path) && new FileInfo(path).Length >= MaxFileBytes)
             path = Path.Combine(DirectoryPath, $"{prefix}-{DateTime.Now:yyyy-MM-dd}-{DateTime.Now:HHmmss}.log");

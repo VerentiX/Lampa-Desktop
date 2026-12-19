@@ -102,15 +102,23 @@ public sealed class SleepPowerMonitor : IDisposable
         {
             // 0 off, 1 on, 2 dim — display-off is not sleep; keep it for lid/clamshell only.
             if (setting.Data == 2) return;
-            lock (_gate) _displayOn = setting.Data != 0;
-            ScheduleEvaluate();
+            lock (_gate)
+            {
+                _displayOn = setting.Data != 0;
+                if (_displayOn == true && _lidOpen != false) _classicSuspend = false;
+            }
+            ScheduleEvaluate(immediate: setting.Data != 0);
             return;
         }
 
         if (setting.PowerSetting == LidSwitchStateChange)
         {
-            lock (_gate) _lidOpen = setting.Data != 0;
-            ScheduleEvaluate();
+            lock (_gate)
+            {
+                if (_lidOpen == false && setting.Data != 0) _classicSuspend = false;
+                _lidOpen = setting.Data != 0;
+            }
+            ScheduleEvaluate(immediate: setting.Data != 0);
         }
     }
 

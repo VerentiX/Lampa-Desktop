@@ -16,7 +16,8 @@ public static class SingBoxConfigBuilder
         IReadOnlyCollection<string>? customProxyDomains = null, IReadOnlyCollection<string>? customDirectDomains = null,
         bool useFullBlockList = true, bool routeExceptRussia = false, int ruleSetUpdateDays = 3,
         bool whitelistMode = false, string logLevel = "warn",
-        string lastProxyOutbound = "", int clashApiPort = 19090)
+        string lastProxyOutbound = "", int clashApiPort = 19090,
+        bool appsOnlyThroughVpn = false)
     {
         var effectivePriority = whitelistMode ? activePriority : Math.Min(activePriority, 4);
         var outbounds = ReadOutbounds(profile);
@@ -29,7 +30,7 @@ public static class SingBoxConfigBuilder
         var root = new JsonObject
         {
             ["log"] = new JsonObject { ["level"] = LogStore.ToSingBoxLevel(logLevel), ["timestamp"] = true },
-            ["dns"] = BuildDns(useFullBlockList, effectivePriority, routeExceptRussia, customProxyDomains ?? []),
+            ["dns"] = BuildDns(useFullBlockList, effectivePriority, routeExceptRussia, customProxyDomains ?? [], customDirectDomains ?? []),
             ["inbounds"] = BuildInbounds(httpPort, useTun),
             ["outbounds"] = outbounds,
             ["http_clients"] = new JsonArray
@@ -39,7 +40,7 @@ public static class SingBoxConfigBuilder
             },
             ["route"] = BuildRoute(bypassApplications ?? [], effectivePriority,
                 customProxyDomains ?? [], customDirectDomains ?? [], useFullBlockList, routeExceptRussia,
-                Math.Clamp(ruleSetUpdateDays, 1, 7)),
+                Math.Clamp(ruleSetUpdateDays, 1, 7), appsOnlyThroughVpn),
             ["experimental"] = new JsonObject
             {
                 ["clash_api"] = new JsonObject
@@ -224,10 +225,10 @@ public static class SingBoxConfigBuilder
     }
 
     private static JsonObject BuildDns(bool useFullBlockList, int activePriority, bool routeExceptRussia,
-        IReadOnlyCollection<string> customProxyDomains)
+        IReadOnlyCollection<string> customProxyDomains, IReadOnlyCollection<string> customDirectDomains)
     {
         var p5 = activePriority >= 5;
-        var splitRussia = !p5 && (useFullBlockList || routeExceptRussia);
+        var splitRussia = !p5 && !useFullBlockList && routeExceptRussia;
         var selectiveFullRouting = splitRussia;
         var servers = new JsonArray
         {
@@ -241,8 +242,7 @@ public static class SingBoxConfigBuilder
                 ["path"] = "/dns-query", ["detour"] = ProxyTag
             }
         };
-        if (selectiveFullRouting)
-            servers.Add(new JsonObject
+        servers.Add(new JsonObject
             {
                 ["type"] = "https", ["tag"] = "dns-direct", ["server"] = "77.88.8.8", ["server_port"] = 443,
                 // No explicit detour: sing-box lx.29 rejects detouring a DNS
@@ -253,14 +253,13 @@ public static class SingBoxConfigBuilder
         var dns = new JsonObject
         {
             ["servers"] = servers,
-            ["final"] = "dns-tunnel",
+            ["final"] = p5 || splitRussia ? "dns-tunnel" : "dns-direct",
         // The Windows TUN adapter must not advertise IPv6 unless the selected
         // outbound can actually carry it. Chromium otherwise prefers AAAA,
         // completes the synthetic TUN connect and then loses the TLS handshake
         // with ERR_CONNECTION_CLOSED on IPv4-only upstream routes.
             ["strategy"] = "ipv4_only"
         };
-        if (selectiveFullRouting)
         {
             var dnsRules = new JsonArray();
             var custom = NormalizeHostList(customProxyDomains);
@@ -270,11 +269,28 @@ public static class SingBoxConfigBuilder
                     ["domain_suffix"] = new JsonArray(custom.Select(x => (JsonNode?)x).ToArray()),
                     ["server"] = "dns-tunnel"
                 });
-            dnsRules.Add(new JsonObject
+            var customDirect = NormalizeHostList(customDirectDomains);
+            if (customDirect.Length > 0)
+                dnsRules.Add(new JsonObject
+                {
+                    ["domain_suffix"] = new JsonArray(customDirect.Select(x => (JsonNode?)x).ToArray()),
+                    ["server"] = "dns-direct"
+                });
+            if (!p5)
             {
-                ["rule_set"] = new JsonArray("roscom-category-ru", "roscom-whitelist"),
-                ["server"] = "dns-direct"
-            });
+                dnsRules.Add(new JsonObject { ["rule_set"] = "ru-blocked-all", ["server"] = "dns-tunnel" });
+                if (useFullBlockList)
+                    dnsRules.Add(new JsonObject { ["rule_set"] = ServiceRuleTags(), ["server"] = "dns-tunnel" });
+            }
+            if (selectiveFullRouting)
+            {
+                dnsRules.Add(new JsonObject { ["rule_set"] = "ru-blocked-all", ["server"] = "dns-tunnel" });
+                dnsRules.Add(new JsonObject
+                {
+                    ["rule_set"] = new JsonArray("runet-category-ru", "runet-inside-only"),
+                    ["server"] = "dns-direct"
+                });
+            }
             dns["rules"] = dnsRules;
         }
         return dns;
@@ -307,25 +323,26 @@ public static class SingBoxConfigBuilder
 
     private static JsonObject BuildRoute(IReadOnlyCollection<string> bypassApplications, int activePriority,
         IReadOnlyCollection<string> customProxyDomains, IReadOnlyCollection<string> customDirectDomains,
-        bool useFullBlockList, bool routeExceptRussia, int ruleSetUpdateDays)
+        bool useFullBlockList, bool routeExceptRussia, int ruleSetUpdateDays, bool appsOnlyThroughVpn)
     {
         var p5 = activePriority >= 5;
-        var selectiveFullRouting = useFullBlockList && !p5;
+        var splitRussia = !useFullBlockList && routeExceptRussia && !p5;
         var rules = new JsonArray
         {
             new JsonObject { ["action"] = "sniff", ["timeout"] = "100ms" },
             new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" }
         };
-        rules.Add(new JsonObject { ["network"] = "udp", ["port"] = 443, ["action"] = "reject" });
-        rules.Add(new JsonObject { ["rule_set"] = "ads-all", ["outbound"] = "block" });
+        // Explicit user domains take precedence over all automatic policies.
         AddDomainRule(rules, customProxyDomains, ProxyTag);
         AddDomainRule(rules, customDirectDomains, "direct");
-        if (bypassApplications.Count > 0)
-            rules.Add(new JsonObject
-            {
-                ["process_path"] = new JsonArray(bypassApplications.Select(x => (JsonNode?)x).ToArray()),
-                ["outbound"] = "direct"
-            });
+        rules.Add(new JsonObject { ["network"] = "udp", ["port"] = 443, ["action"] = "reject" });
+        // "Only these apps" must win before any domain rule, otherwise a game
+        // left unchecked still follows the foreign-name route into the proxy.
+        if (appsOnlyThroughVpn && bypassApplications.Count > 0)
+            rules.Add(ProcessRule(bypassApplications, directForEveryoneElse: true));
+        rules.Add(new JsonObject { ["rule_set"] = "ads-all", ["outbound"] = "block" });
+        if (!appsOnlyThroughVpn && bypassApplications.Count > 0)
+            rules.Add(ProcessRule(bypassApplications, directForEveryoneElse: false));
 
         var ruleSets = new JsonArray();
         // Direct CDN, not through the proxy. A proxy detour cannot run until a
@@ -348,13 +365,16 @@ public static class SingBoxConfigBuilder
             rules.Add(new JsonObject { ["rule_set"] = new JsonArray("lampa-sber", "lampa-tbank"), ["outbound"] = ProxyTag });
             rules.Add(new JsonObject { ["rule_set"] = "roscom-whitelist", ["outbound"] = "direct" });
         }
-        else if (selectiveFullRouting || routeExceptRussia)
+        else if (splitRussia)
         {
             // Russian sites go direct. A foreign name goes to the proxy even
             // when its CDN address is inside Russia (YouTube serves video from
             // Google caches whose IPs are in the Russian geoip list). Raw IPs
             // with no sniffed name still use that geoip list.
             AddRussiaDirectSets(ruleSets, ruleSetUpdateDays);
+            AddRunetBlockedSets(ruleSets, ruleSetUpdateDays);
+            // Blocked RU domains must win over the broad Russian TLD list.
+            rules.Add(new JsonObject { ["rule_set"] = "ru-blocked-all", ["outbound"] = ProxyTag });
             rules.Add(RussiaDomainDirectRule());
             rules.Add(new JsonObject
             {
@@ -366,9 +386,16 @@ public static class SingBoxConfigBuilder
         else
         {
             AddRunetBlockedSets(ruleSets, ruleSetUpdateDays);
+            if (useFullBlockList)
+            {
+                foreach (var service in ProxyServices)
+                    AddRemoteRuleSet(ruleSets, "service-" + service,
+                        $"{RunetFreedomSrs}/rule-set-geosite/geosite-{service}.srs", ruleSetUpdateDays);
+                rules.Add(new JsonObject { ["rule_set"] = ServiceRuleTags(), ["outbound"] = ProxyTag });
+            }
             rules.Add(new JsonObject
             {
-                ["rule_set"] = new JsonArray("ru-blocked", "ru-blocked-ip"),
+                ["rule_set"] = new JsonArray("ru-blocked-all", "ru-blocked-ip"),
                 ["outbound"] = ProxyTag
             });
         }
@@ -388,10 +415,23 @@ public static class SingBoxConfigBuilder
         return new JsonObject
         {
             ["rules"] = rules, ["rule_set"] = ruleSets,
-            ["final"] = p5 || selectiveFullRouting || routeExceptRussia ? ProxyTag : "direct",
+            ["final"] = p5 || splitRussia ? ProxyTag : "direct",
             ["auto_detect_interface"] = true, ["default_domain_resolver"] = "dns-bootstrap",
             ["default_http_client"] = "rules-direct"
         };
+    }
+
+    private static JsonObject ProcessRule(IReadOnlyCollection<string> apps, bool directForEveryoneElse)
+    {
+        var rule = new JsonObject
+        {
+            ["process_path"] = new JsonArray(apps.Select(x => (JsonNode?)x).ToArray()),
+            ["outbound"] = "direct"
+        };
+        // invert: every process that is NOT checked goes direct. Checked
+        // processes fall through and use the normal route.
+        if (directForEveryoneElse) rule["invert"] = true;
+        return rule;
     }
 
     private static void AddDomainRule(JsonArray rules, IEnumerable<string> domains, string outbound)
@@ -438,33 +478,36 @@ public static class SingBoxConfigBuilder
         return true;
     }
 
+    private static readonly string[] ProxyServices = ["google", "youtube", "discord", "telegram", "meta", "twitter", "openai", "anthropic", "github"];
+    private static JsonArray ServiceRuleTags() => new(ProxyServices.Select(x => (JsonNode?)("service-" + x)).ToArray());
+
     private const string RunetFreedomSrs =
         "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box";
 
     private static void AddRunetBlockedSets(JsonArray target, int updateDays)
     {
-        AddRemoteRuleSet(target, "ru-blocked",
-            $"{RunetFreedomSrs}/rule-set-geosite/geosite-ru-blocked.srs", updateDays);
+        AddRemoteRuleSet(target, "ru-blocked-all",
+            $"{RunetFreedomSrs}/rule-set-geosite/geosite-ru-blocked-all.srs", updateDays);
         AddRemoteRuleSet(target, "ru-blocked-ip",
             $"{RunetFreedomSrs}/rule-set-geoip/geoip-ru-blocked.srs", updateDays);
     }
 
     private static void AddRussiaDirectSets(JsonArray target, int updateDays)
     {
-        AddRemoteRuleSet(target, "roscom-whitelist", "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/sing-box/whitelist.srs", updateDays);
-        AddRemoteRuleSet(target, "roscom-category-ru", "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/sing-box/category-ru.srs", updateDays);
-        AddRemoteRuleSet(target, "roscom-ip-direct", "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/sing-box/direct.srs", updateDays);
+        AddRemoteRuleSet(target, "runet-inside-only", $"{RunetFreedomSrs}/rule-set-geosite/geosite-ru-available-only-inside.srs", updateDays);
+        AddRemoteRuleSet(target, "runet-category-ru", $"{RunetFreedomSrs}/rule-set-geosite/geosite-category-ru.srs", updateDays);
+        AddRemoteRuleSet(target, "runet-ip-ru", $"{RunetFreedomSrs}/rule-set-geoip/geoip-ru.srs", updateDays);
     }
 
     private static JsonObject RussiaDomainDirectRule() => new()
     {
-        ["rule_set"] = new JsonArray("roscom-category-ru", "roscom-whitelist"),
+        ["rule_set"] = new JsonArray("runet-category-ru", "runet-inside-only"),
         ["outbound"] = "direct"
     };
 
     private static JsonObject RussiaIpDirectRule() => new()
     {
-        ["rule_set"] = "roscom-ip-direct",
+        ["rule_set"] = "runet-ip-ru",
         ["outbound"] = "direct"
     };
 
