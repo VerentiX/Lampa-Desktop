@@ -398,6 +398,10 @@ public static class SingBoxConfigBuilder
                 ["rule_set"] = new JsonArray("ru-blocked-all", "ru-blocked-ip"),
                 ["outbound"] = ProxyTag
             });
+            // Voice UDP has no domain name, and the voice address is outside
+            // the blocked-IP list, so the direct final would send the channel
+            // join out of the tunnel. Domain lists only cover the TCP gateway.
+            AddDiscordVoiceRules(rules);
         }
 
         // Native sing-box has no global Xray `IPIfNonMatch` switch.  Reproduce
@@ -479,6 +483,40 @@ public static class SingBoxConfigBuilder
     }
 
     private static readonly string[] ProxyServices = ["google", "youtube", "discord", "telegram", "meta", "twitter", "openai", "anthropic", "github"];
+    private static readonly string[] DiscordProcessNames =
+        ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "DiscordDevelopment.exe"];
+    // Published Discord voice blocks. 35.217.0.0/16 covers the Finland
+    // servers seen as unnamed UDP in client logs. A short public IP list
+    // missed that address, so the rule uses the voice subnets instead.
+    private static readonly string[] DiscordVoiceCidrs =
+    [
+        "34.0.0.0/16", "35.207.0.0/16", "35.212.0.0/16", "35.213.0.0/16",
+        "35.214.0.0/16", "35.215.0.0/16", "35.217.0.0/16", "35.219.0.0/16",
+        "66.22.192.0/18"
+    ];
+
+    private static void AddDiscordVoiceRules(JsonArray rules)
+    {
+        rules.Add(new JsonObject
+        {
+            ["process_name"] = new JsonArray(DiscordProcessNames.Select(x => (JsonNode?)x).ToArray()),
+            ["network"] = "udp",
+            ["outbound"] = ProxyTag
+        });
+        rules.Add(new JsonObject
+        {
+            ["ip_cidr"] = new JsonArray(DiscordVoiceCidrs.Select(x => (JsonNode?)x).ToArray()),
+            ["outbound"] = ProxyTag
+        });
+        // Discord media ports. The desktop log showed these UDP flows leaving
+        // direct toward Cloudflare while the voice channel was opening.
+        rules.Add(new JsonObject
+        {
+            ["network"] = "udp",
+            ["port_range"] = "19294:19344",
+            ["outbound"] = ProxyTag
+        });
+    }
     private static JsonArray ServiceRuleTags() => new(ProxyServices.Select(x => (JsonNode?)("service-" + x)).ToArray());
 
     private const string RunetFreedomSrs =

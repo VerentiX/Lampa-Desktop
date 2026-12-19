@@ -784,7 +784,7 @@ public partial class MainWindow : Window
         BlockedOnlyRouteBtn.IsEnabled = !_settings.UseFullBlockList;
         if (_settings.UseFullBlockList)
         {
-            RoutePolicyHint.Text = "Блокировки и проблемные сервисы (Google/YouTube, AI, Discord, Telegram, Meta, Twitter, GitHub) — через VPN. Остальное, включая магазины и их CDN, — напрямую. Пользовательские доменные правила имеют приоритет. P5+: белые списки.";
+            RoutePolicyHint.Text = "Блокировки и проблемные сервисы (Google/YouTube, AI, Discord, Telegram, Meta, Twitter, GitHub) — через VPN. Голосовые каналы Discord тоже через VPN. Остальное, включая магазины, игры и их CDN, — напрямую. Пользовательские доменные правила имеют приоритет. P5+: белые списки.";
             return;
         }
         ExceptRuRouteBtn.Tag = _settings.RouteExceptRussia ? "active" : null;

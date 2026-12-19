@@ -556,7 +556,7 @@
                   Width="320">
             <StackPanel>
               <TextBlock Text="Полная" Foreground="#FFB300" FontWeight="SemiBold" FontSize="14" />
-              <TextBlock Text="P0–P4: блокировки и сайты с ограничением для РФ через VPN, остальное напрямую. P5+: белые списки."
+              <TextBlock Text="P0–P4: блокировки, сайты с ограничением для РФ и голосовые каналы Discord через VPN, остальное напрямую. P5+: белые списки."
                          Foreground="#CCFFF4E6"
                          FontSize="12"
                          TextWrapping="Wrap"

@@ -30,6 +30,12 @@ internal static class RoutingTests
                 if (root["route"]!["final"]!.GetValue<string>() != "direct" || root["dns"]!["final"]!.GetValue<string>() != "dns-direct") throw new Exception("Default route/DNS must be direct");
                 if (rules.Any(x => x?["domain_regex"] is not null)) throw new Exception("Catch-all proxy must be absent");
                 if (mode == 0 && !sets.Any(x => x?["tag"]?.GetValue<string>() == "service-anthropic")) throw new Exception("AI service rules missing");
+                if (!rules.Any(x => x?["ip_cidr"]?.ToJsonString().Contains("35.217.0.0/16") == true && x?["outbound"]?.GetValue<string>() == "proxy"))
+                    throw new Exception("Discord voice subnets must use the proxy");
+                if (!rules.Any(x => x?["process_name"]?.ToJsonString().Contains("Discord.exe") == true && x?["network"]?.GetValue<string>() == "udp" && x?["outbound"]?.GetValue<string>() == "proxy"))
+                    throw new Exception("Discord UDP must use the proxy");
+                if (!rules.Any(x => x?["port_range"]?.GetValue<string>() == "19294:19344" && x?["outbound"]?.GetValue<string>() == "proxy"))
+                    throw new Exception("Discord media ports must use the proxy");
             }
             File.WriteAllText(Path.Combine("C:/Projects/LxBox/temp/route-check", $"generated-{mode}.json"), root.ToJsonString());
         }
